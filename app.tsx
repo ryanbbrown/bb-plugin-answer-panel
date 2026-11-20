@@ -71,7 +71,7 @@ function HtmlAnswer({ answer }: { answer: Shown }) {
     const base = new URL(answer.baseUrl, window.location.href).href;
     const head = [
       `<base href="${escapeAttribute(base)}">`,
-      `<style>${themeCss()}html{color-scheme:light dark}body{margin:0;padding:16px;color:var(--foreground);font-family:system-ui,sans-serif}</style>`,
+      `<style>${themeCss()}html{color-scheme:light dark;background:var(--background)}body{margin:0;padding:16px;color:var(--foreground);font-family:system-ui,sans-serif}</style>`,
     ].join("");
     const match = /<head(\s[^>]*)?>/i.exec(answer.content);
     if (match) {

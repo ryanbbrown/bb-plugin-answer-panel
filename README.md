@@ -7,7 +7,7 @@ A BB plugin that adds an **Answer** tab to the side panel of every thread. The t
 The agent writes its answer to the thread's storage folder (`$BB_THREAD_STORAGE` inside the thread):
 
 - `answer.md`: shown with BB's chat Markdown renderer.
-- `answer.html`: shown in a sandboxed frame that can run scripts. Relative links and assets resolve against the storage folder. BB's theme CSS variables (`--foreground`, `--background`, and others) are available.
+- `answer.html`: shown in a sandboxed frame that can run scripts. Relative links and assets resolve against the storage folder. BB's theme CSS variables (`--foreground`, `--background`, `--border`, `--muted-foreground`, and others) are available, and the frame uses `--background` and `--foreground` by default. Use these variables or translucent colors; hard-coded light colors are unreadable in the dark theme.
 
 When both files exist, the tab shows the one written last. Files larger than 5 MiB are refused.
 
