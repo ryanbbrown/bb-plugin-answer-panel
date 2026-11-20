@@ -13,7 +13,7 @@ When both files exist, the tab shows the one written last. Files larger than 5 M
 
 ## Updates
 
-While the tab is open and the window is visible, it asks the server once a second for the file's SHA-256 and reloads only when it changes. An HTML answer reloads its frame, so its scroll position resets.
+While the tab is open and the window is visible, it asks the server once a second for the file's SHA-256 and reloads only when it changes. An HTML answer reloads its frame and keeps its scroll position.
 
 The plugin does not tell agents to write the answer file. Put that rule in your agent instructions.
 

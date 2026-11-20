@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
-import { Markdown, definePluginApp, useRpc } from "@get-bb/plugin-sdk/app";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Markdown, definePluginApp, useBbNavigate, useRpc } from "@get-bb/plugin-sdk/app";
+import { buildSrcDoc, parseFrameMessage, resolveLink } from "./frame";
 import type { Answer, rpcContract } from "./server";
 
 const POLL_MS = 1000;
@@ -51,40 +52,51 @@ function useAnswer(threadId: string): State {
   return state;
 }
 
-/** bb's theme custom properties, so an HTML answer can use var(--foreground) and the like. */
-function themeCss(): string {
-  const style = getComputedStyle(document.documentElement);
-  const vars: string[] = [];
-  for (let i = 0; i < style.length; i++) {
-    const name = style.item(i);
-    if (name.startsWith("--")) vars.push(`${name}:${style.getPropertyValue(name)};`);
-  }
-  return `:root{${vars.join("")}}`;
-}
+function HtmlAnswer({ threadId, answer }: { threadId: string; answer: Shown }) {
+  const navigate = useBbNavigate();
+  const frame = useRef<HTMLIFrameElement>(null);
+  const scrollY = useRef(0);
+  // Rebuilt only when the answer changes; the saved scroll position goes into the new document.
+  const srcDoc = useMemo(
+    () => buildSrcDoc(answer.content, answer.baseUrl, scrollY.current),
+    [answer],
+  );
 
-function escapeAttribute(value: string): string {
-  return value.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;");
-}
+  useEffect(() => {
+    const onMessage = (event: MessageEvent) => {
+      if (event.source !== frame.current?.contentWindow) return;
+      const message = parseFrameMessage(event.data);
+      if (message === null) return;
+      if (message.kind === "scroll") {
+        scrollY.current = message.y;
+        return;
+      }
+      const target = resolveLink(message.href);
+      if (target === null) return;
+      if (target.kind === "url") navigate.openUrl(target.url);
+      else if (target.kind === "thread") navigate.toThread(target.threadId, { split: true });
+      else if (target.kind === "host-file") {
+        navigate.experimental_openFilePreview({
+          target: { kind: "host", hostId: answer.hostId, path: target.path },
+          location: null,
+        });
+      } else {
+        navigate.experimental_openFilePreview({
+          target: { kind: "thread-storage", threadId, path: target.path },
+          location: null,
+        });
+      }
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, [navigate, threadId, answer.hostId]);
 
-function HtmlAnswer({ answer }: { answer: Shown }) {
-  const srcDoc = useMemo(() => {
-    const base = new URL(answer.baseUrl, window.location.href).href;
-    const head = [
-      `<base href="${escapeAttribute(base)}">`,
-      `<style>${themeCss()}html{color-scheme:light dark;background:var(--background)}body{margin:0;padding:16px;color:var(--foreground);font-family:system-ui,sans-serif}</style>`,
-    ].join("");
-    const match = /<head(\s[^>]*)?>/i.exec(answer.content);
-    if (match) {
-      const at = match.index + match[0].length;
-      return answer.content.slice(0, at) + head + answer.content.slice(at);
-    }
-    return `<!doctype html><html><head>${head}</head><body>${answer.content}</body></html>`;
-  }, [answer]);
   return (
     <iframe
+      ref={frame}
       title="Answer"
       srcDoc={srcDoc}
-      sandbox="allow-scripts allow-forms allow-popups"
+      sandbox="allow-scripts allow-forms"
       className="block size-full min-h-0 flex-1 border-0"
     />
   );
@@ -99,8 +111,8 @@ function AnswerTab({ threadId }: { threadId: string }) {
   if (state.kind === "none") {
     return (
       <p className="p-4 text-sm text-muted-foreground">
-        No answer yet. The agent writes it to <code>$BB_THREAD_STORAGE/answer.md</code> or{" "}
-        <code>answer.html</code>.
+        No answer yet. The agent writes it to <code>$BB_THREAD_STORAGE/answer.html</code> or{" "}
+        <code>answer.md</code>.
       </p>
     );
   }
@@ -108,7 +120,7 @@ function AnswerTab({ threadId }: { threadId: string }) {
   if (answer.kind === "html") {
     return (
       <div className="flex size-full min-h-0 flex-col">
-        <HtmlAnswer answer={answer} />
+        <HtmlAnswer threadId={threadId} answer={answer} />
       </div>
     );
   }

@@ -20,6 +20,8 @@ const answerSchema = z.discriminatedUnion("kind", [
       baseUrl: z.string(),
       // Absolute storage folder, for Markdown file links.
       storageRootPath: z.string(),
+      // The thread's machine, for links to absolute file paths.
+      hostId: z.string(),
     })
     .strict(),
 ]);
@@ -60,6 +62,14 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
+  /** The host of the thread's environment, or the storage host when the thread has no environment. */
+  async function threadHostId(threadId: string, storageHostId: string): Promise<string> {
+    const thread = await bb.sdk.threads.get({ threadId, include: "environment" });
+    const environment = "environment" in thread ? thread.environment : null;
+    const hostId = (environment as { hostId?: unknown } | null)?.hostId;
+    return typeof hostId === "string" ? hostId : storageHostId;
+  }
+
   bb.rpc.register(rpcContract, {
     read: async ({ threadId, knownSha256 }): Promise<Answer> => {
       const { storageRootPath, hostId } = await bb.sdk.threads.storageLocation({ threadId });
@@ -88,6 +98,7 @@ export default async function plugin(bb: BbPluginApi) {
         content: file.content,
         baseUrl: `/api/v1/threads/${encodeURIComponent(threadId)}/thread-storage/files/`,
         storageRootPath,
+        hostId: await threadHostId(threadId, hostId),
       };
     },
   });
