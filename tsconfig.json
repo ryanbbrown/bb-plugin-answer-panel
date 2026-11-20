@@ -18,6 +18,6 @@
   "include": [
     "server.ts",
     "app.tsx",
-    "frame.ts"
+    "native-html.tsx"
   ]
 }
