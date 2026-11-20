@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
-import { Markdown, definePluginApp, useRpc } from "@get-bb/plugin-sdk/app";
-import { NativeHtml } from "./native-html";
+import { Markdown, definePluginApp, experimental_useAppPanel, useRpc } from "@get-bb/plugin-sdk/app";
+import { NativeHtml, type OpenFile } from "./native-html";
 import type { Answer, rpcContract } from "./server";
 
 const POLL_MS = 1000;
@@ -52,8 +52,32 @@ function useAnswer(threadId: string): State {
   return state;
 }
 
+/** Opens a file in BB's built-in preview tab and selects that tab. */
+function useOpenFile(threadId: string): OpenFile {
+  const rpc = useRpc<typeof rpcContract>();
+  const panel = experimental_useAppPanel();
+  return (file) => {
+    void (async () => {
+      const { path } = await rpc.call("openPreview", { threadId, file });
+      // The new tab reaches this client through BB's tab sync, so wait for it.
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        const tab = panel
+          .getTabs()
+          .tabs.find((candidate) => candidate.detail.kind === "file" && candidate.detail.path === path);
+        if (tab !== undefined) {
+          panel.selectTab(tab.key);
+          return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+    })();
+  };
+}
+
 function AnswerTab({ threadId }: { threadId: string }) {
   const state = useAnswer(threadId);
+  const openFile = useOpenFile(threadId);
   if (state.kind === "loading") return null;
   if (state.kind === "error") {
     return <p className="p-4 text-sm text-destructive">Cannot read the answer: {state.message}</p>;
@@ -75,6 +99,7 @@ function AnswerTab({ threadId }: { threadId: string }) {
           baseUrl={answer.baseUrl}
           threadId={threadId}
           hostId={answer.hostId}
+          openFile={openFile}
         />
       </div>
     );

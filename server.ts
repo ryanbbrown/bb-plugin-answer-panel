@@ -37,6 +37,17 @@ export const rpcContract = defineRpcContract({
       .strict(),
     output: answerSchema,
   },
+  // Adds a built-in file preview tab to the thread's panel. Plugin file links cannot choose
+  // the viewer (BB drops it), so this writes the tab that "Open with built-in preview" makes.
+  openPreview: {
+    input: z
+      .object({
+        threadId: z.string().min(1).max(200),
+        file: z.object({ kind: z.enum(["host", "thread-storage"]), path: z.string().min(1).max(4096) }).strict(),
+      })
+      .strict(),
+    output: z.object({ path: z.string() }).strict(),
+  },
 });
 
 type AnswerKind = keyof typeof ANSWER_FILES;
@@ -100,6 +111,39 @@ export default async function plugin(bb: BbPluginApi) {
         storageRootPath,
         hostId: await threadHostId(threadId, hostId),
       };
+    },
+    openPreview: async ({ threadId, file }) => {
+      const absolutePath =
+        file.kind === "host"
+          ? file.path
+          : path.join((await bb.sdk.threads.storageLocation({ threadId })).storageRootPath, file.path);
+      if (!path.isAbsolute(absolutePath)) throw new Error("File paths must be absolute.");
+      const thread = await bb.sdk.threads.get({ threadId, include: "environment" });
+      const environment = "environment" in thread ? thread.environment : null;
+      const environmentId = (environment as { id?: unknown } | null)?.id;
+      const envId = typeof environmentId === "string" ? environmentId : null;
+      const { revision, tabs } = await bb.sdk.threads.tabs.get({ threadId });
+      const exists = tabs.some((tab) => tab.kind === "host-file-preview" && tab.path === absolutePath);
+      if (!exists) {
+        const owner = envId === null ? `thread:${threadId}` : `thread:${threadId}:environment:${envId}`;
+        await bb.sdk.threads.tabs.update({
+          threadId,
+          expectedRevision: revision,
+          tabs: [
+            ...tabs,
+            {
+              id: `host-file-preview:${encodeURIComponent(absolutePath)}:${encodeURIComponent(owner)}`,
+              kind: "host-file-preview",
+              environmentId: envId,
+              hostId: null,
+              threadId,
+              lineRange: null,
+              path: absolutePath,
+            },
+          ],
+        });
+      }
+      return { path: absolutePath };
     },
   });
 }
