@@ -37,7 +37,90 @@ export const rpcContract = defineRpcContract({
       .strict(),
     output: answerSchema,
   },
+  markDone: {
+    input: z
+      .object({
+        threadId: z.string().min(1).max(200),
+        heading: z.string().min(1).max(1000),
+      })
+      .strict(),
+    output: z.object({ removed: z.boolean() }).strict(),
+  },
 });
+
+/** Trimmed text with runs of whitespace collapsed; the identity of a topic heading. */
+export function headingKey(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+const ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " " };
+
+function htmlText(html: string): string {
+  return html
+    .replace(/<[^>]*>/g, "")
+    .replace(/&(#x[0-9a-f]+|#[0-9]+|[a-z]+);/gi, (match, entity: string) => {
+      if (entity[0] === "#") {
+        const code = entity[1] === "x" || entity[1] === "X" ? parseInt(entity.slice(2), 16) : parseInt(entity.slice(1), 10);
+        return String.fromCodePoint(code);
+      }
+      return ENTITIES[entity.toLowerCase()] ?? match;
+    });
+}
+
+interface Marker {
+  tag: "h2" | "h3" | "hr" | "end";
+  start: number;
+  end: number;
+  text: string;
+}
+
+/**
+ * Removes the "For you" topic whose <h3> text is `heading`: the <h3> and everything after it up to
+ * the next <h2>, <h3>, or <hr>. When no topic is left, also removes the "For you" <h2> and one <hr>.
+ * Works on the source text, so the rest of the file keeps its formatting. Returns null when the topic is absent.
+ */
+function removeTopic(content: string, heading: string): string | null {
+  // Blank out comments, styles, and scripts so that tags inside them do not count. Offsets stay the same.
+  const masked = content.replace(/<!--[\s\S]*?-->|<(style|script)\b[\s\S]*?<\/\1\s*>/gi, (match) => " ".repeat(match.length));
+  const markers: Marker[] = [];
+  for (const match of masked.matchAll(/<(h[23])\b[^>]*>([\s\S]*?)<\/\1\s*>|<hr\b[^>]*>|<\/body\s*>/gi)) {
+    const start = match.index;
+    const end = start + match[0].length;
+    const tag = match[1] ? (match[1].toLowerCase() as "h2" | "h3") : /^<hr/i.test(match[0]) ? "hr" : "end";
+    markers.push({ tag, start, end, text: match[2] ? headingKey(htmlText(match[2])) : "" });
+  }
+  markers.push({ tag: "end", start: content.length, end: content.length, text: "" });
+
+  const forYou = markers.findIndex((marker) => marker.tag === "h2" && marker.text.toLowerCase() === "for you");
+  if (forYou < 0) return null;
+  let sectionEnd = forYou + 1;
+  while (markers[sectionEnd]!.tag === "h3") sectionEnd++;
+  const topics = markers.slice(forYou + 1, sectionEnd);
+  const index = topics.findIndex((marker) => marker.text === heading);
+  if (index < 0) return null;
+
+  let start: number;
+  let end: number;
+  if (topics.length > 1) {
+    start = topics[index]!.start;
+    end = markers[forYou + 1 + index + 1]!.start;
+  } else {
+    // The section becomes empty: remove it with the <hr> after it, or else the <hr> before it.
+    const before = markers[forYou - 1];
+    const after = markers[sectionEnd]!;
+    start = markers[forYou]!.start;
+    end = after.start;
+    // Also remove the whitespace on the far side of the <hr>, so that no blank lines stay.
+    if (after.tag === "hr") {
+      end = after.end;
+      while (end < content.length && /\s/.test(content[end]!)) end++;
+    } else if (before?.tag === "hr") {
+      start = before.start;
+      while (start > 0 && /\s/.test(content[start - 1]!)) start--;
+    }
+  }
+  return content.slice(0, start) + content.slice(end);
+}
 
 type AnswerKind = keyof typeof ANSWER_FILES;
 type ReadFile = Awaited<ReturnType<BbPluginApi["sdk"]["files"]["read"]>>;
@@ -100,6 +183,39 @@ export default async function plugin(bb: BbPluginApi) {
         storageRootPath,
         hostId: await threadHostId(threadId, hostId),
       };
+    },
+    markDone: async ({ threadId, heading }) => {
+      const key = headingKey(heading);
+      const { storageRootPath, hostId } = await bb.sdk.threads.storageLocation({ threadId });
+      const filePath = path.join(storageRootPath, ANSWER_FILES.html);
+      let removed = false;
+      // The agent can rewrite the file at the same time; read again and retry when the write conflicts.
+      for (let attempt = 0; attempt < 5 && !removed; attempt++) {
+        const file = await readIfPresent(storageRootPath, hostId, ANSWER_FILES.html);
+        if (file === null || file.contentEncoding !== "utf8") break;
+        const content = removeTopic(file.content, key);
+        if (content === null) break;
+        const result = await bb.sdk.files.write({
+          path: filePath,
+          rootPath: storageRootPath,
+          hostId,
+          content,
+          expectedSha256: file.sha256,
+        });
+        removed = result.outcome === "written";
+      }
+      await bb.sdk.threads.send({
+        threadId,
+        mode: "queue-if-active",
+        input: [
+          {
+            type: "text",
+            mentions: [],
+            text: `[Answer pane] Ryan marked the topic "${key}" as done and removed it from the pane. Do not add it back.`,
+          },
+        ],
+      });
+      return { removed };
     },
   });
 }

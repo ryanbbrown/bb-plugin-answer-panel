@@ -1,9 +1,10 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Markdown, definePluginApp, useBbNavigate, useRpc } from "@get-bb/plugin-sdk/app";
 import { NativeHtml } from "./native-html";
 import type { Answer, rpcContract } from "./server";
 
 const POLL_MS = 1000;
+const UNDO_MS = 5000;
 
 type Shown = Exclude<Answer, { kind: "none" } | { kind: "unchanged" }>;
 type State =
@@ -52,9 +53,76 @@ function useAnswer(threadId: string): State {
   return state;
 }
 
+/**
+ * "For you" topics that Ryan marked as done. A topic hides at once; after UNDO_MS the server removes it
+ * from the file and tells the agent. A removed topic stays hidden until the file changes.
+ */
+function useDoneTopics(threadId: string, answerSha256: string | null) {
+  const rpc = useRpc<typeof rpcContract>();
+  const timers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
+  const [pending, setPending] = useState<string[]>([]);
+  const [removed, setRemoved] = useState<string[]>([]);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => setRemoved([]), [answerSha256]);
+
+  const markDone = useCallback(
+    (heading: string) => {
+      if (timers.current.has(heading)) return;
+      setError(null);
+      setPending((list) => [...list, heading]);
+      timers.current.set(
+        heading,
+        setTimeout(async () => {
+          timers.current.delete(heading);
+          try {
+            await rpc.call("markDone", { threadId, heading });
+            setRemoved((list) => [...list, heading]);
+          } catch (cause) {
+            setError(`Cannot mark "${heading}" as done: ${cause instanceof Error ? cause.message : String(cause)}`);
+          }
+          setPending((list) => list.filter((item) => item !== heading));
+        }, UNDO_MS),
+      );
+    },
+    [rpc, threadId],
+  );
+
+  const undo = useCallback((heading: string) => {
+    clearTimeout(timers.current.get(heading));
+    timers.current.delete(heading);
+    setPending((list) => list.filter((item) => item !== heading));
+  }, []);
+
+  const hidden = useMemo(() => new Set([...pending, ...removed]), [pending, removed]);
+  return { pending, hidden, error, markDone, undo };
+}
+
+function UndoBar({ pending, error, undo }: { pending: string[]; error: string | null; undo: (heading: string) => void }) {
+  if (pending.length === 0 && error === null) return null;
+  return (
+    <div className="flex flex-none flex-col gap-1 border-t border-border bg-muted px-4 py-2 text-sm">
+      {error !== null && <p className="text-destructive">{error}</p>}
+      {pending.map((heading) => (
+        <div key={heading} className="flex items-center gap-3">
+          <span className="min-w-0 flex-1 truncate">Marked "{heading}" as done.</span>
+          <button
+            type="button"
+            className="flex-none rounded-md border border-border px-2 py-0.5 font-medium hover:bg-background"
+            onClick={() => undo(heading)}
+          >
+            Undo
+          </button>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 function AnswerTab({ threadId }: { threadId: string }) {
   const state = useAnswer(threadId);
   const navigate = useBbNavigate();
+  const done = useDoneTopics(threadId, state.kind === "shown" ? state.answer.sha256 : null);
   if (state.kind === "loading") return null;
   if (state.kind === "error") {
     return <p className="p-4 text-sm text-destructive">Cannot read the answer: {state.message}</p>;
@@ -70,14 +138,19 @@ function AnswerTab({ threadId }: { threadId: string }) {
   const { answer } = state;
   if (answer.kind === "html") {
     return (
-      <div className="size-full overflow-auto p-4">
-        <NativeHtml
-          content={answer.content}
-          baseUrl={answer.baseUrl}
-          threadId={threadId}
-          hostId={answer.hostId}
-          storageRootPath={answer.storageRootPath}
-        />
+      <div className="flex size-full flex-col">
+        <div className="min-h-0 flex-1 overflow-auto p-4">
+          <NativeHtml
+            content={answer.content}
+            baseUrl={answer.baseUrl}
+            threadId={threadId}
+            hostId={answer.hostId}
+            storageRootPath={answer.storageRootPath}
+            hiddenTopics={done.hidden}
+            onDone={done.markDone}
+          />
+        </div>
+        <UndoBar pending={done.pending} error={done.error} undo={done.undo} />
       </div>
     );
   }
