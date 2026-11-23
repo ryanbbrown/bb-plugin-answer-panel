@@ -18,7 +18,8 @@ pre{background:var(--muted);border-radius:var(--radius,6px);padding:10px 12px;ov
 pre code{background:none;padding:0}
 table{border-collapse:collapse;width:100%!important;max-width:none!important;table-layout:auto!important;font-size:.95em}
 th,td{border:1px solid var(--border);padding:4px 8px;text-align:left;vertical-align:top}
-th,td,th :not(pre,pre *),td :not(pre,pre *){white-space:normal!important;overflow-wrap:anywhere!important;word-break:normal!important}
+th,td,th :not(pre,pre *),td :not(pre,pre *){white-space:normal!important;overflow-wrap:break-word!important;word-break:normal!important}
+.answer-pane-table-tight :is(th,td,th :not(pre,pre *),td :not(pre,pre *)){overflow-wrap:anywhere!important}
 th,td{min-width:0!important;max-width:none!important}
 th{background:var(--muted);font-weight:600}
 .answer-pane-table{overflow-x:auto}
@@ -143,6 +144,8 @@ function makeColumnsResizable(container: HTMLElement, saved: ColumnWidths): void
     wrapper.className = "answer-pane-table";
     table.replaceWith(wrapper);
     wrapper.append(table);
+    // Words break only between letters when the table cannot fit the pane otherwise.
+    if (table.offsetWidth > wrapper.clientWidth) table.classList.add("answer-pane-table-tight");
     const known = saved.get(key);
     const count = Array.from(header.cells).reduce((sum, cell) => sum + cell.colSpan, 0);
     if (known?.length === count) setColumnWidths(table, known);
