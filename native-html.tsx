@@ -130,7 +130,17 @@ function measureColumns(row: HTMLTableRowElement): number[] {
  * Puts each table in a horizontal scroll box and adds a drag handle between each two columns of its first row.
  * Dragging a handle moves width between the two columns beside it, so the table keeps the pane width.
  */
-function makeColumnsResizable(container: HTMLElement, saved: ColumnWidths): void {
+function makeColumnsResizable(container: HTMLElement, saved: ColumnWidths): () => void {
+  // Measure again at each width change: a hidden pane measures 0, and the pane width can change.
+  const fit = new ResizeObserver((entries) => {
+    for (const { target } of entries) {
+      const table = target.firstElementChild;
+      if (!(table instanceof HTMLTableElement) || target.clientWidth === 0) continue;
+      table.classList.remove("answer-pane-table-tight");
+      // Words break only between letters when the table cannot fit the pane otherwise.
+      if (table.offsetWidth > target.clientWidth) table.classList.add("answer-pane-table-tight");
+    }
+  });
   for (const table of Array.from(container.querySelectorAll("table"))) {
     const header = table.rows[0];
     if (header === undefined || header.cells.length === 0) continue;
@@ -139,8 +149,7 @@ function makeColumnsResizable(container: HTMLElement, saved: ColumnWidths): void
     wrapper.className = "answer-pane-table";
     table.replaceWith(wrapper);
     wrapper.append(table);
-    // Words break only between letters when the table cannot fit the pane otherwise.
-    if (table.offsetWidth > wrapper.clientWidth) table.classList.add("answer-pane-table-tight");
+    fit.observe(wrapper);
     const cells = Array.from(header.cells);
     const count = cells.reduce((sum, cell) => sum + cell.colSpan, 0);
     const known = saved.get(key);
@@ -182,6 +191,7 @@ function makeColumnsResizable(container: HTMLElement, saved: ColumnWidths): void
       cell.append(handle);
     }
   }
+  return () => fit.disconnect();
 }
 
 const REMOVED_ELEMENTS = "script,iframe,frame,object,embed,base,meta,link,noscript,template,form";
@@ -405,8 +415,9 @@ export function NativeHtml({
     style.textContent = `.answer-pane-html{${BASE_CSS}}\n.answer-pane-html{${css}}`;
     container.replaceChildren(style, ...Array.from(body.childNodes));
     addDoneButtons(container, (key) => onDoneRef.current(key));
-    makeColumnsResizable(container, columnWidths.current);
+    const stopFit = makeColumnsResizable(container, columnWidths.current);
     setLinks(found.map((link, index) => ({ ...link, slot: slots[index]! })));
+    return stopFit;
   }, [content, baseUrl]);
 
   // A topic is its <h3> and the elements after it up to the next <h2>, <h3>, or <hr>.
