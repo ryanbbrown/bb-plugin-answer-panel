@@ -5,6 +5,7 @@ import type { Answer, rpcContract } from "./server";
 
 const POLL_MS = 1000;
 const UNDO_MS = 5000;
+const NO_DONE: readonly string[] = [];
 
 type Shown = Exclude<Answer, { kind: "none" } | { kind: "unchanged" }>;
 type State =
@@ -21,23 +22,23 @@ function useAnswer(threadId: string): State {
   useEffect(() => {
     let stopped = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    let knownSha256: string | null = null;
+    let knownVersion: string | null = null;
 
     const tick = async () => {
       if (document.visibilityState === "visible") {
         try {
-          const result = await rpc.call("read", { threadId, knownSha256 });
+          const result = await rpc.call("read", { threadId, knownVersion });
           if (stopped) return;
           if (result.kind === "none") {
-            knownSha256 = null;
+            knownVersion = null;
             setState({ kind: "none" });
           } else if (result.kind !== "unchanged") {
-            knownSha256 = result.sha256;
+            knownVersion = result.version;
             setState({ kind: "shown", answer: result });
           }
         } catch (error) {
           if (stopped) return;
-          knownSha256 = null;
+          knownVersion = null;
           setState({ kind: "error", message: error instanceof Error ? error.message : String(error) });
         }
       }
@@ -55,16 +56,17 @@ function useAnswer(threadId: string): State {
 
 /**
  * "For you" topics that Ryan marked as done. A topic hides at once; after UNDO_MS the server removes it
- * from the file and tells the agent. A removed topic stays hidden until the file changes.
+ * from the file and adds it to the done list. A topic stays hidden while it is pending or in the done list.
  */
-function useDoneTopics(threadId: string, answerSha256: string | null) {
+function useDoneTopics(threadId: string, version: string | null, done: readonly string[]) {
   const rpc = useRpc<typeof rpcContract>();
   const timers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
   const [pending, setPending] = useState<string[]>([]);
   const [removed, setRemoved] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => setRemoved([]), [answerSha256]);
+  // After a change, the server's done list includes the removed topics.
+  useEffect(() => setRemoved([]), [version]);
 
   const markDone = useCallback(
     (heading: string) => {
@@ -94,7 +96,7 @@ function useDoneTopics(threadId: string, answerSha256: string | null) {
     setPending((list) => list.filter((item) => item !== heading));
   }, []);
 
-  const hidden = useMemo(() => new Set([...pending, ...removed]), [pending, removed]);
+  const hidden = useMemo(() => new Set([...done, ...pending, ...removed]), [done, pending, removed]);
   return { pending, hidden, error, markDone, undo };
 }
 
@@ -122,7 +124,8 @@ function UndoBar({ pending, error, undo }: { pending: string[]; error: string | 
 function AnswerTab({ threadId }: { threadId: string }) {
   const state = useAnswer(threadId);
   const navigate = useBbNavigate();
-  const done = useDoneTopics(threadId, state.kind === "shown" ? state.answer.sha256 : null);
+  const shown = state.kind === "shown" ? state.answer : null;
+  const done = useDoneTopics(threadId, shown?.version ?? null, shown?.done ?? NO_DONE);
   if (state.kind === "loading") return null;
   if (state.kind === "error") {
     return <p className="p-4 text-sm text-destructive">Cannot read the answer: {state.message}</p>;

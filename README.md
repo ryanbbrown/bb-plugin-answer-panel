@@ -21,15 +21,18 @@ When both files exist, the tab shows the one written last. Files larger than 5 M
 
 ## Done button
 
-In an HTML answer, each `<h3>` topic of the "For you" section (from `<h2>For you</h2>` to the next `<h2>` or `<hr>`) has a Done button. A click hides the topic and shows an Undo bar for 5 seconds. After 5 seconds the server removes the topic from `answer.html` (the `<h3>` and everything after it up to the next `<h2>`, `<h3>`, or `<hr>`; also the "For you" heading and one `<hr>` when no topic is left), and queues this message to the thread:
+In an HTML answer, each `<h3>` topic of the "For you" section (from `<h2>For you</h2>` to the next `<h2>` or `<hr>`) has a Done button. A click hides the topic and shows an Undo bar for 5 seconds. After 5 seconds the server:
 
-`[Answer pane] Ryan marked the topic "<heading>" as done and removed it from the pane. Do not add it back.`
+- Removes the topic from `answer.html`: the `<h3>` and everything after it up to the next `<h2>`, `<h3>`, or `<hr>`; also the "For you" heading and one `<hr>` when no topic is left. The server edits the file text in place, so the rest of the file keeps its formatting.
+- Adds the heading to `answer-done.json` in the same folder, a JSON array of heading texts (trimmed, with runs of whitespace collapsed). It creates the file when it is missing.
 
-The server edits the file text in place, so the rest of the file keeps its formatting. When the topic is no longer in the file, it sends the message and does not write.
+Both writes check the SHA-256 that was read and read again when the agent changed the file at the same time. The plugin sends no message to the agent.
+
+The pane hides each "For you" topic whose heading is in `answer-done.json`, also when the agent writes the topic again. When all topics are hidden, it also hides the "For you" heading and its `<hr>`. The agent reads `answer-done.json` to leave those topics out.
 
 ## Updates
 
-While the tab is open and the window is visible, it asks the server once a second for the file's SHA-256 and reloads only when it changes. The pane keeps its scroll position when the answer changes.
+While the tab is open and the window is visible, it asks the server once a second for the SHA-256 of the answer file and of `answer-done.json`, and reloads only when one changes. The pane keeps its scroll position when the answer changes.
 
 The plugin does not tell agents to write the answer file. Put that rule in your agent instructions.
 

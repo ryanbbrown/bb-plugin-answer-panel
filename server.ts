@@ -4,16 +4,19 @@ import { z } from "zod";
 
 /** Answer files, relative to the thread's storage folder. */
 const ANSWER_FILES = { markdown: "answer.md", html: "answer.html" } as const;
+/** JSON array of the "For you" topic headings that Ryan marked as done. */
+const DONE_FILE = "answer-done.json";
 const MAX_BYTES = 5 * 1024 * 1024;
 
 const answerSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("none") }).strict(),
-  // The file is the same as the one the caller already shows.
+  // The answer and the done list are the same as the ones the caller already shows.
   z.object({ kind: z.literal("unchanged") }).strict(),
   z
     .object({
       kind: z.enum(["markdown", "html"]),
-      sha256: z.string(),
+      // Changes when the answer file or the done list changes.
+      version: z.string(),
       modifiedAtMs: z.number().nullable(),
       content: z.string(),
       // Base URL for relative links and assets in an HTML answer.
@@ -22,6 +25,8 @@ const answerSchema = z.discriminatedUnion("kind", [
       storageRootPath: z.string(),
       // The thread's machine, for links to absolute file paths.
       hostId: z.string(),
+      // Headings of "For you" topics to hide.
+      done: z.array(z.string()),
     })
     .strict(),
 ]);
@@ -32,7 +37,7 @@ export const rpcContract = defineRpcContract({
     input: z
       .object({
         threadId: z.string().min(1).max(200),
-        knownSha256: z.string().max(128).nullable(),
+        knownVersion: z.string().max(300).nullable(),
       })
       .strict(),
     output: answerSchema,
@@ -44,7 +49,7 @@ export const rpcContract = defineRpcContract({
         heading: z.string().min(1).max(1000),
       })
       .strict(),
-    output: z.object({ removed: z.boolean() }).strict(),
+    output: z.object({}).strict(),
   },
 });
 
@@ -125,6 +130,17 @@ function removeTopic(content: string, heading: string): string | null {
 type AnswerKind = keyof typeof ANSWER_FILES;
 type ReadFile = Awaited<ReturnType<BbPluginApi["sdk"]["files"]["read"]>>;
 
+/** The headings in answer-done.json; an unreadable file counts as an empty list. */
+function doneList(file: ReadFile | null): string[] {
+  if (file === null || file.contentEncoding !== "utf8") return [];
+  try {
+    const value: unknown = JSON.parse(file.content);
+    return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string").map(headingKey) : [];
+  } catch {
+    return [];
+  }
+}
+
 function httpStatus(error: unknown): number | null {
   if (typeof error !== "object" || error === null) return null;
   const status = (error as { status?: unknown }).status;
@@ -145,6 +161,33 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
+  /**
+   * Writes `change(file)` to the file unless it returns null. The agent can write the file at the same
+   * time, so the write checks the SHA-256 that was read, and reads again on a conflict.
+   */
+  async function updateFile(
+    rootPath: string,
+    hostId: string,
+    file: string,
+    change: (current: ReadFile | null) => string | null,
+  ): Promise<void> {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const current = await readIfPresent(rootPath, hostId, file);
+      const content = change(current);
+      if (content === null) return;
+      const result = await bb.sdk.files.write({
+        path: path.join(rootPath, file),
+        rootPath,
+        hostId,
+        content,
+        createParents: false,
+        expectedSha256: current?.sha256 ?? null,
+      });
+      if (result.outcome === "written") return;
+    }
+    throw new Error(`${file} kept changing; try again.`);
+  }
+
   /** The host of the thread's environment, or the storage host when the thread has no environment. */
   async function threadHostId(threadId: string, storageHostId: string): Promise<string> {
     const thread = await bb.sdk.threads.get({ threadId, include: "environment" });
@@ -154,11 +197,12 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   bb.rpc.register(rpcContract, {
-    read: async ({ threadId, knownSha256 }): Promise<Answer> => {
+    read: async ({ threadId, knownVersion }): Promise<Answer> => {
       const { storageRootPath, hostId } = await bb.sdk.threads.storageLocation({ threadId });
-      const [markdown, html] = await Promise.all([
+      const [markdown, html, doneFile] = await Promise.all([
         readIfPresent(storageRootPath, hostId, ANSWER_FILES.markdown),
         readIfPresent(storageRootPath, hostId, ANSWER_FILES.html),
+        readIfPresent(storageRootPath, hostId, DONE_FILE),
       ]);
       // When both files exist, the one written last is the answer.
       const candidates = (
@@ -171,51 +215,32 @@ export default async function plugin(bb: BbPluginApi) {
       const [kind, file] = candidates.reduce((a, b) =>
         (b[1].modifiedAtMs ?? 0) > (a[1].modifiedAtMs ?? 0) ? b : a,
       );
-      if (file.sha256 === knownSha256) return { kind: "unchanged" };
+      const version = `${file.sha256}:${doneFile?.sha256 ?? ""}`;
+      if (version === knownVersion) return { kind: "unchanged" };
       if (file.contentEncoding !== "utf8") throw new Error(`${ANSWER_FILES[kind]} is not UTF-8 text.`);
       if (file.sizeBytes > MAX_BYTES) throw new Error(`${ANSWER_FILES[kind]} is larger than 5 MiB.`);
       return {
         kind,
-        sha256: file.sha256,
+        version,
         modifiedAtMs: file.modifiedAtMs ?? null,
         content: file.content,
         baseUrl: `/api/v1/threads/${encodeURIComponent(threadId)}/thread-storage/files/`,
         storageRootPath,
         hostId: await threadHostId(threadId, hostId),
+        done: doneList(doneFile),
       };
     },
     markDone: async ({ threadId, heading }) => {
       const key = headingKey(heading);
       const { storageRootPath, hostId } = await bb.sdk.threads.storageLocation({ threadId });
-      const filePath = path.join(storageRootPath, ANSWER_FILES.html);
-      let removed = false;
-      // The agent can rewrite the file at the same time; read again and retry when the write conflicts.
-      for (let attempt = 0; attempt < 5 && !removed; attempt++) {
-        const file = await readIfPresent(storageRootPath, hostId, ANSWER_FILES.html);
-        if (file === null || file.contentEncoding !== "utf8") break;
-        const content = removeTopic(file.content, key);
-        if (content === null) break;
-        const result = await bb.sdk.files.write({
-          path: filePath,
-          rootPath: storageRootPath,
-          hostId,
-          content,
-          expectedSha256: file.sha256,
-        });
-        removed = result.outcome === "written";
-      }
-      await bb.sdk.threads.send({
-        threadId,
-        mode: "queue-if-active",
-        input: [
-          {
-            type: "text",
-            mentions: [],
-            text: `[Answer pane] Ryan marked the topic "${key}" as done and removed it from the pane. Do not add it back.`,
-          },
-        ],
+      await updateFile(storageRootPath, hostId, ANSWER_FILES.html, (file) =>
+        file === null || file.contentEncoding !== "utf8" ? null : removeTopic(file.content, key),
+      );
+      await updateFile(storageRootPath, hostId, DONE_FILE, (file) => {
+        const done = doneList(file);
+        return done.includes(key) ? null : `${JSON.stringify([...done, key], null, 2)}\n`;
       });
-      return { removed };
+      return {};
     },
   });
 }
