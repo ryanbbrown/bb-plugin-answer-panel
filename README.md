@@ -17,6 +17,8 @@ Links in an HTML answer become BB links, with BB's right-click menu:
 - A relative path: BB's file link for the file in the thread's storage folder.
 - `#id`: scrolls inside the pane.
 
+Each table in an HTML answer has resizable columns. Drag the right edge of a cell in the table's first row to set that column's width; the other columns keep their widths, and a table wider than the pane scrolls sideways. The pane keeps the widths of a table, by its first-row text, when the agent rewrites the answer, until the tab closes.
+
 When both files exist, the tab shows the one written last. Files larger than 5 MiB are refused.
 
 ## Done button
