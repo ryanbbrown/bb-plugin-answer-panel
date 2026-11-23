@@ -16,8 +16,10 @@ a{color:var(--primary);text-decoration:underline;text-underline-offset:2px;curso
 code{font-family:var(--font-mono,ui-monospace,monospace);font-size:.9em;background:var(--muted);border-radius:4px;padding:.1em .3em}
 pre{background:var(--muted);border-radius:var(--radius,6px);padding:10px 12px;overflow:auto}
 pre code{background:none;padding:0}
-table{border-collapse:collapse;width:100%;font-size:.95em}
+table{border-collapse:collapse;width:100%!important;max-width:none!important;table-layout:auto!important;font-size:.95em}
 th,td{border:1px solid var(--border);padding:4px 8px;text-align:left;vertical-align:top}
+th,td,th :not(pre,pre *),td :not(pre,pre *){white-space:normal!important;overflow-wrap:anywhere!important;word-break:normal!important}
+th,td{min-width:0!important;max-width:none!important}
 th{background:var(--muted);font-weight:600}
 .answer-pane-table{overflow-x:auto}
 .answer-pane-resizable{position:relative}
@@ -114,9 +116,13 @@ function setColumnWidths(table: HTMLTableElement, widths: number[]): HTMLTableCo
   });
   group.append(...cols);
   table.insertBefore(group, table.caption?.nextSibling ?? table.firstChild);
-  table.style.tableLayout = "fixed";
-  table.style.width = `${widths.reduce((sum, width) => sum + width, 0)}px`;
+  table.style.setProperty("table-layout", "fixed", "important");
+  setTableWidth(table, widths);
   return cols;
+}
+
+function setTableWidth(table: HTMLTableElement, widths: number[]): void {
+  table.style.setProperty("width", `${widths.reduce((sum, width) => sum + width, 0)}px`, "important");
 }
 
 /** Current widths of the table's columns, measured from its first row. */
@@ -157,7 +163,7 @@ function makeColumnsResizable(container: HTMLElement, saved: ColumnWidths): void
         const onMove = (move: PointerEvent) => {
           widths[index] = Math.max(MIN_COLUMN_WIDTH, startWidth + move.clientX - startX);
           cols[index]!.style.width = `${widths[index]}px`;
-          table.style.width = `${widths.reduce((sum, width) => sum + width, 0)}px`;
+          setTableWidth(table, widths);
         };
         const onUp = () => {
           handle.removeEventListener("pointermove", onMove);
