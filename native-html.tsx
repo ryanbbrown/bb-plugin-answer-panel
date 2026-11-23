@@ -99,41 +99,36 @@ function addDoneButtons(container: HTMLElement, onDone: (key: string) => void): 
 
 const MIN_COLUMN_WIDTH = 40;
 
-/** Column widths in pixels, by table header text, so that a width stays when the agent rewrites the answer. */
+/** Column widths as fractions of the table width, by table header text, so that they stay when the agent rewrites the answer. */
 type ColumnWidths = Map<string, number[]>;
 
 function headerKey(row: HTMLTableRowElement): string {
   return Array.from(row.cells, (cell) => `${cell.colSpan}:${headingKey(cell.textContent ?? "")}`).join("|");
 }
 
-/** Gives the table fixed layout with a <colgroup> of pixel widths, and returns its <col> elements. */
-function setColumnWidths(table: HTMLTableElement, widths: number[]): HTMLTableColElement[] {
+/** Gives the table fixed layout with a <colgroup> of widths in fractions of the table width, and returns its <col> elements. */
+function setColumnWidths(table: HTMLTableElement, fractions: number[]): HTMLTableColElement[] {
   table.querySelectorAll("colgroup,col").forEach((element) => element.remove());
   const group = document.createElement("colgroup");
-  const cols = widths.map((width) => {
+  const cols = fractions.map((fraction) => {
     const col = document.createElement("col");
-    col.style.width = `${width}px`;
+    col.style.width = `${fraction * 100}%`;
     return col;
   });
   group.append(...cols);
   table.insertBefore(group, table.caption?.nextSibling ?? table.firstChild);
   table.style.setProperty("table-layout", "fixed", "important");
-  setTableWidth(table, widths);
   return cols;
 }
 
-function setTableWidth(table: HTMLTableElement, widths: number[]): void {
-  table.style.setProperty("width", `${widths.reduce((sum, width) => sum + width, 0)}px`, "important");
-}
-
-/** Current widths of the table's columns, measured from its first row. */
+/** Current widths of the table's columns in pixels, measured from its first row. */
 function measureColumns(row: HTMLTableRowElement): number[] {
   return Array.from(row.cells).flatMap((cell) => Array<number>(cell.colSpan).fill(cell.getBoundingClientRect().width / cell.colSpan));
 }
 
 /**
- * Puts each table in a horizontal scroll box and adds a drag handle to the right edge of each cell in its first row.
- * Dragging a handle sets that column's width; the other columns keep theirs.
+ * Puts each table in a horizontal scroll box and adds a drag handle between each two columns of its first row.
+ * Dragging a handle moves width between the two columns beside it, so the table keeps the pane width.
  */
 function makeColumnsResizable(container: HTMLElement, saved: ColumnWidths): void {
   for (const table of Array.from(container.querySelectorAll("table"))) {
@@ -146,11 +141,12 @@ function makeColumnsResizable(container: HTMLElement, saved: ColumnWidths): void
     wrapper.append(table);
     // Words break only between letters when the table cannot fit the pane otherwise.
     if (table.offsetWidth > wrapper.clientWidth) table.classList.add("answer-pane-table-tight");
+    const cells = Array.from(header.cells);
+    const count = cells.reduce((sum, cell) => sum + cell.colSpan, 0);
     const known = saved.get(key);
-    const count = Array.from(header.cells).reduce((sum, cell) => sum + cell.colSpan, 0);
     if (known?.length === count) setColumnWidths(table, known);
     let column = 0;
-    for (const cell of Array.from(header.cells)) {
+    for (const cell of cells.slice(0, -1)) {
       column += cell.colSpan;
       const index = column - 1;
       const handle = document.createElement("span");
@@ -159,20 +155,24 @@ function makeColumnsResizable(container: HTMLElement, saved: ColumnWidths): void
         if (event.button !== 0) return;
         event.preventDefault();
         const widths = measureColumns(header);
-        const cols = setColumnWidths(table, widths);
+        const total = widths.reduce((sum, width) => sum + width, 0);
+        const fractions = widths.map((width) => width / total);
+        const cols = setColumnWidths(table, fractions);
         const startX = event.clientX;
-        const startWidth = widths[index]!;
+        const [left, right] = [widths[index]!, widths[index + 1]!];
         handle.setPointerCapture(event.pointerId);
         const onMove = (move: PointerEvent) => {
-          widths[index] = Math.max(MIN_COLUMN_WIDTH, startWidth + move.clientX - startX);
-          cols[index]!.style.width = `${widths[index]}px`;
-          setTableWidth(table, widths);
+          const delta = Math.min(Math.max(move.clientX - startX, MIN_COLUMN_WIDTH - left), right - MIN_COLUMN_WIDTH);
+          fractions[index] = (left + delta) / total;
+          fractions[index + 1] = (right - delta) / total;
+          cols[index]!.style.width = `${fractions[index] * 100}%`;
+          cols[index + 1]!.style.width = `${fractions[index + 1] * 100}%`;
         };
         const onUp = () => {
           handle.removeEventListener("pointermove", onMove);
           handle.removeEventListener("pointerup", onUp);
           handle.removeEventListener("pointercancel", onUp);
-          saved.set(key, [...widths]);
+          saved.set(key, [...fractions]);
         };
         handle.addEventListener("pointermove", onMove);
         handle.addEventListener("pointerup", onUp);
