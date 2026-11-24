@@ -4,6 +4,7 @@ import { createPortal } from "react-dom";
 import { Markdown, UrlLink, useBbNavigate, type ExperimentalLiveFileTarget } from "@get-bb/plugin-sdk/app";
 
 /** Styles plain semantic HTML in BB's theme. The answer's own CSS comes after it and wins. */
+// b,strong use 700: a copy puts the computed font-weight on the clipboard, and Slack pastes a weight under 700 as plain text.
 const BASE_CSS = `
 color:var(--foreground);font-size:14px;line-height:1.55;overflow-wrap:anywhere;
 h1,h2,h3,h4{line-height:1.3;margin:1.2em 0 .5em;font-weight:600}
@@ -28,7 +29,7 @@ th{background:var(--muted);font-weight:600}
 .answer-pane-col-resize:hover,.answer-pane-col-resize:active{background:var(--primary);opacity:.5}
 blockquote{margin:.6em 0;padding-left:12px;border-left:3px solid var(--border);color:var(--muted-foreground)}
 img,svg{max-width:100%}
-b,strong{font-weight:600}
+b,strong{font-weight:700}
 .answer-pane-file,.answer-pane-file *:not(svg,path){display:inline;margin:0;padding:0;font:inherit;color:inherit}
 .answer-pane-topic{display:flex;align-items:baseline;gap:8px}
 .answer-pane-topic-text{flex:1;min-width:0}
