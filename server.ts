@@ -80,13 +80,16 @@ interface Marker {
 }
 
 /**
- * Removes the "For you" topic whose <h3> text is `heading`: the <h3> and everything after it up to
- * the next <h2>, <h3>, or <hr>. When no topic is left, also removes the "For you" <h2> and one <hr>.
+ * Removes the "For you" topic whose <h3> text is `heading`, plus any divider <hr> that becomes redundant.
+ * When no topic is left, removes the "For you" <h2> and its section divider <hr>.
  * Works on the source text, so the rest of the file keeps its formatting. Returns null when the topic is absent.
  */
 function removeTopic(content: string, heading: string): string | null {
-  // Blank out comments, styles, and scripts so that tags inside them do not count. Offsets stay the same.
-  const masked = content.replace(/<!--[\s\S]*?-->|<(style|script)\b[\s\S]*?<\/\1\s*>/gi, (match) => " ".repeat(match.length));
+  // Blank out comments and non-rendered blocks so that tags inside them do not count. Offsets stay the same.
+  const masked = content.replace(
+    /<!--[\s\S]*?-->|<(style|script|template|noscript)\b[\s\S]*?<\/\1\s*>/gi,
+    (match) => " ".repeat(match.length),
+  );
   const markers: Marker[] = [];
   for (const match of masked.matchAll(/<(h[23])\b[^>]*>([\s\S]*?)<\/\1\s*>|<hr\b[^>]*>|<\/body\s*>/gi)) {
     const start = match.index;
@@ -96,32 +99,47 @@ function removeTopic(content: string, heading: string): string | null {
   }
   markers.push({ tag: "end", start: content.length, end: content.length, text: "" });
 
+  const onlyGap = (a: Marker, b: Marker): boolean => masked.slice(a.end, b.start).trim() === "";
+
   const forYou = markers.findIndex((marker) => marker.tag === "h2" && marker.text.toLowerCase() === "for you");
   if (forYou < 0) return null;
   let sectionEnd = forYou + 1;
-  while (markers[sectionEnd]!.tag === "h3") sectionEnd++;
-  const topics = markers.slice(forYou + 1, sectionEnd);
-  const index = topics.findIndex((marker) => marker.text === heading);
+  while (markers[sectionEnd]!.tag !== "h2" && markers[sectionEnd]!.tag !== "end") sectionEnd++;
+
+  const topicIndices: number[] = [];
+  for (let i = forYou + 1; i < sectionEnd; i++) {
+    if (markers[i]!.tag === "h3") topicIndices.push(i);
+  }
+  const index = topicIndices.findIndex((i) => markers[i]!.text === heading);
   if (index < 0) return null;
+
+  const hasNextH2 = markers[sectionEnd]!.tag === "h2";
+  const beforeEnd = sectionEnd - 1 > forYou ? markers[sectionEnd - 1]! : null;
+  const trailingRule = hasNextH2 && beforeEnd?.tag === "hr" && onlyGap(beforeEnd, markers[sectionEnd]!) ? beforeEnd : null;
 
   let start: number;
   let end: number;
-  if (topics.length > 1) {
-    start = topics[index]!.start;
-    end = markers[forYou + 1 + index + 1]!.start;
+  if (topicIndices.length > 1) {
+    const markerIndex = topicIndices[index]!;
+    start = markers[markerIndex]!.start;
+    if (index < topicIndices.length - 1) {
+      end = markers[topicIndices[index + 1]!]!.start;
+    } else {
+      const beforeTopic = markerIndex - 1 > forYou ? markers[markerIndex - 1]! : null;
+      if (beforeTopic?.tag === "hr" && onlyGap(beforeTopic, markers[markerIndex]!)) {
+        start = beforeTopic.start;
+      }
+      end = (trailingRule ?? markers[sectionEnd]!).start;
+    }
   } else {
-    // The section becomes empty: remove it with the <hr> after it, or else the <hr> before it.
-    const before = markers[forYou - 1];
-    const after = markers[sectionEnd]!;
     start = markers[forYou]!.start;
-    end = after.start;
-    // Also remove the whitespace on the far side of the <hr>, so that no blank lines stay.
-    if (after.tag === "hr") {
-      end = after.end;
-      while (end < content.length && /\s/.test(content[end]!)) end++;
-    } else if (before?.tag === "hr") {
-      start = before.start;
-      while (start > 0 && /\s/.test(content[start - 1]!)) start--;
+    end = markers[sectionEnd]!.start;
+    if (!hasNextH2) {
+      const before = markers[forYou - 1];
+      if (before?.tag === "hr" && onlyGap(before, markers[forYou]!)) {
+        start = before.start;
+        while (start > 0 && /\s/.test(content[start - 1]!)) start--;
+      }
     }
   }
   return content.slice(0, start) + content.slice(end);
