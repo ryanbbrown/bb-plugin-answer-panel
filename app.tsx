@@ -1,55 +1,173 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Markdown, definePluginApp, useBbNavigate, useRpc } from "@get-bb/plugin-sdk/app";
+import {
+  Markdown,
+  definePluginApp,
+  experimental_useTabVisible,
+  useBbNavigate,
+  useRealtime,
+  useRealtimeConnectionState,
+  useRpc,
+} from "@get-bb/plugin-sdk/app";
 import { NativeHtml } from "./native-html";
 import type { Answer, rpcContract } from "./server";
 
-const POLL_MS = 1000;
+const FALLBACK_POLL_MS = 15_000;
+const UNCACHED_DEBOUNCE_MS = 60;
+const CACHED_REVALIDATE_MS = 120;
+const MAX_CACHED_ANSWERS = 64;
 const UNDO_MS = 5000;
 const NO_DONE: readonly string[] = [];
 
 type Shown = Exclude<Answer, { kind: "none" } | { kind: "unchanged" }>;
-type State =
-  | { kind: "loading" }
-  | { kind: "none" }
-  | { kind: "error"; message: string }
-  | { kind: "shown"; answer: Shown };
+type CachedState = { kind: "none" } | { kind: "shown"; answer: Shown };
+type State = { kind: "loading" } | { kind: "error"; message: string } | CachedState;
 
-/** Reads the thread's answer file once a second while the page is visible. */
+// Keeps recent answers across thread switches so cycling back renders at once.
+const answerCache = new Map<string, CachedState>();
+
+function cacheAnswer(threadId: string, value: CachedState): void {
+  if (answerCache.has(threadId)) answerCache.delete(threadId);
+  answerCache.set(threadId, value);
+  while (answerCache.size > MAX_CACHED_ANSWERS) {
+    const oldest = answerCache.keys().next().value;
+    if (oldest === undefined) break;
+    answerCache.delete(oldest);
+  }
+}
+
+function isAnswerChangedFor(payload: unknown, threadId: string): boolean {
+  return (
+    typeof payload === "object" &&
+    payload !== null &&
+    (payload as { threadId?: unknown }).threadId === threadId
+  );
+}
+
+/** Reads the thread's answer file via realtime invalidation with a slow fallback poll while visible. */
 function useAnswer(threadId: string): State {
   const rpc = useRpc<typeof rpcContract>();
-  const [state, setState] = useState<State>({ kind: "loading" });
+  const tabVisible = experimental_useTabVisible();
+  const [state, setState] = useState<State>(() => answerCache.get(threadId) ?? { kind: "loading" });
+  const knownVersionRef = useRef<string | null>(
+    (() => {
+      const cached = answerCache.get(threadId);
+      return cached?.kind === "shown" ? cached.answer.version : null;
+    })(),
+  );
+  const requestSeqRef = useRef(0);
+  const inFlightRef = useRef(false);
+  const pendingRefetchRef = useRef(false);
+  const mountedThreadRef = useRef(threadId);
+  const tabVisibleRef = useRef(tabVisible);
+  tabVisibleRef.current = tabVisible;
 
-  useEffect(() => {
-    let stopped = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let knownVersion: string | null = null;
+  // Sync cached state immediately when switching threads.
+  const prevThreadRef = useRef(threadId);
+  if (prevThreadRef.current !== threadId) {
+    prevThreadRef.current = threadId;
+    mountedThreadRef.current = threadId;
+    const cached = answerCache.get(threadId);
+    knownVersionRef.current = cached?.kind === "shown" ? cached.answer.version : null;
+    requestSeqRef.current += 1;
+    inFlightRef.current = false;
+    pendingRefetchRef.current = false;
+    setState(cached ?? { kind: "loading" });
+  }
 
-    const tick = async () => {
-      if (document.visibilityState === "visible") {
-        try {
-          const result = await rpc.call("read", { threadId, knownVersion });
-          if (stopped) return;
-          if (result.kind === "none") {
-            knownVersion = null;
-            setState({ kind: "none" });
-          } else if (result.kind !== "unchanged") {
-            knownVersion = result.version;
-            setState({ kind: "shown", answer: result });
-          }
-        } catch (error) {
-          if (stopped) return;
-          knownVersion = null;
-          setState({ kind: "error", message: error instanceof Error ? error.message : String(error) });
+  const fetchAnswer = useCallback(async () => {
+    if (!tabVisibleRef.current || document.visibilityState !== "visible") return;
+    if (inFlightRef.current) {
+      pendingRefetchRef.current = true;
+      return;
+    }
+    inFlightRef.current = true;
+    const seq = ++requestSeqRef.current;
+    const targetThread = threadId;
+    try {
+      const result = await rpc.call("read", {
+        threadId: targetThread,
+        knownVersion: knownVersionRef.current,
+      });
+      if (seq !== requestSeqRef.current || mountedThreadRef.current !== targetThread) return;
+      if (result.kind === "none") {
+        knownVersionRef.current = null;
+        const next: CachedState = { kind: "none" };
+        cacheAnswer(targetThread, next);
+        setState(next);
+      } else if (result.kind !== "unchanged") {
+        knownVersionRef.current = result.version;
+        const next: CachedState = { kind: "shown", answer: result };
+        cacheAnswer(targetThread, next);
+        setState(next);
+      }
+    } catch (error) {
+      if (seq !== requestSeqRef.current || mountedThreadRef.current !== targetThread) return;
+      knownVersionRef.current = null;
+      setState({ kind: "error", message: error instanceof Error ? error.message : String(error) });
+    } finally {
+      if (mountedThreadRef.current === targetThread) {
+        inFlightRef.current = false;
+        if (pendingRefetchRef.current) {
+          pendingRefetchRef.current = false;
+          void fetchAnswer();
         }
       }
-      if (!stopped) timer = setTimeout(() => void tick(), POLL_MS);
+    }
+  }, [rpc, threadId]);
+
+  useEffect(() => {
+    mountedThreadRef.current = threadId;
+    if (!tabVisible) return;
+    let stopped = false;
+    let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
+    const delayMs = answerCache.has(threadId) ? CACHED_REVALIDATE_MS : UNCACHED_DEBOUNCE_MS;
+
+    const scheduleFallback = () => {
+      fallbackTimer = setTimeout(() => {
+        if (stopped) return;
+        void fetchAnswer().finally(() => {
+          if (!stopped) scheduleFallback();
+        });
+      }, FALLBACK_POLL_MS);
     };
-    void tick();
+
+    const initialTimer = setTimeout(() => {
+      if (stopped) return;
+      void fetchAnswer().finally(() => {
+        if (!stopped) scheduleFallback();
+      });
+    }, delayMs);
+
+    const onVisibility = () => {
+      if (!stopped && document.visibilityState === "visible") void fetchAnswer();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+
     return () => {
       stopped = true;
-      clearTimeout(timer);
+      clearTimeout(initialTimer);
+      clearTimeout(fallbackTimer);
+      document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [rpc, threadId]);
+  }, [fetchAnswer, tabVisible, threadId]);
+
+  useRealtime("answer-changed", (payload) => {
+    if (tabVisibleRef.current && isAnswerChangedFor(payload, threadId)) {
+      void fetchAnswer();
+    }
+  });
+
+  const connection = useRealtimeConnectionState();
+  const wasDisconnected = useRef(false);
+  useEffect(() => {
+    if (connection !== "connected") {
+      wasDisconnected.current = true;
+      return;
+    }
+    if (!wasDisconnected.current) return;
+    wasDisconnected.current = false;
+    if (tabVisibleRef.current) void fetchAnswer();
+  }, [connection, fetchAnswer]);
 
   return state;
 }

@@ -1,3 +1,6 @@
+import { createHash } from "node:crypto";
+import { readFile, stat } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
@@ -165,7 +168,198 @@ function httpStatus(error: unknown): number | null {
   return typeof status === "number" ? status : null;
 }
 
+const LOCATION_TTL_MS = 60_000;
+const UNAVAILABLE_LOCATION_TTL_MS = 2_000;
+const REMOTE_READ_TTL_MS = 2_000;
+const LOCAL_HOSTS_TTL_MS = 300_000;
+const ACTIVE_PUBLISH_THROTTLE_MS = 2_500;
+const MAX_CACHED_THREADS = 200;
+
+interface FileStatKey {
+  mtimeMs: number;
+  size: number;
+}
+
+interface LocationCacheEntry {
+  storageRootPath: string;
+  storageHostId: string;
+  threadHostId: string | null;
+  expiresAt: number;
+  unavailable?: false;
+}
+
+interface UnavailableLocationEntry {
+  unavailable: true;
+  expiresAt: number;
+}
+
+type CachedLocation = LocationCacheEntry | UnavailableLocationEntry;
+
+type SnapshotValue =
+  | { kind: "none" }
+  | Exclude<Answer, { kind: "none" } | { kind: "unchanged" }>;
+
+interface LocalStatStamp {
+  markdown: FileStatKey | null;
+  html: FileStatKey | null;
+  done: FileStatKey | null;
+}
+
+interface CachedRead {
+  snapshot: SnapshotValue;
+  expiresAt: number;
+  localStamp?: LocalStatStamp;
+}
+
+function sameFileStat(a: FileStatKey | null, b: FileStatKey | null): boolean {
+  if (a === null || b === null) return a === b;
+  return a.mtimeMs === b.mtimeMs && a.size === b.size;
+}
+
+function sameLocalStamp(a: LocalStatStamp, b: LocalStatStamp): boolean {
+  return (
+    sameFileStat(a.markdown, b.markdown) &&
+    sameFileStat(a.html, b.html) &&
+    sameFileStat(a.done, b.done)
+  );
+}
+
+function setBounded<K, V>(map: Map<K, V>, key: K, value: V): void {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > MAX_CACHED_THREADS) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+async function statLocalFile(filePath: string): Promise<FileStatKey | null> {
+  try {
+    const info = await stat(filePath);
+    if (!info.isFile()) return null;
+    return { mtimeMs: info.mtimeMs, size: info.size };
+  } catch (error) {
+    const code = (error as { code?: unknown } | null)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") return null;
+    throw error;
+  }
+}
+
+const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
+
+async function readLocalFile(filePath: string, info: FileStatKey): Promise<{
+  content: string;
+  sha256: string;
+  sizeBytes: number;
+  modifiedAtMs: number;
+  isUtf8: boolean;
+}> {
+  const bytes = await readFile(filePath);
+  const sha256 = createHash("sha256").update(bytes).digest("hex");
+  let content = "";
+  let isUtf8 = true;
+  if (bytes.byteLength <= MAX_BYTES) {
+    try {
+      content = utf8Decoder.decode(bytes);
+    } catch {
+      isUtf8 = false;
+    }
+  }
+  return {
+    content,
+    sha256,
+    sizeBytes: bytes.byteLength,
+    modifiedAtMs: Math.floor(info.mtimeMs),
+    isUtf8,
+  };
+}
+
+function doneListFromContent(content: string | null): string[] {
+  if (content === null) return [];
+  try {
+    const value: unknown = JSON.parse(content);
+    return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string").map(headingKey) : [];
+  } catch {
+    return [];
+  }
+}
+
 export default async function plugin(bb: BbPluginApi) {
+  const locationCache = new Map<string, CachedLocation>();
+  const readCache = new Map<string, CachedRead>();
+  const inFlightReads = new Map<string, Promise<SnapshotValue>>();
+  const lastActivePublish = new Map<string, number>();
+
+  const hostname = os.hostname();
+  let localHostIds: { ids: Set<string>; expiresAt: number } | null = null;
+  let localHostIdsInFlight: Promise<Set<string>> | null = null;
+
+  async function isLocalHost(hostId: string): Promise<boolean> {
+    const now = Date.now();
+    if (localHostIds !== null && now < localHostIds.expiresAt) {
+      return localHostIds.ids.has(hostId);
+    }
+    if (localHostIdsInFlight === null) {
+      localHostIdsInFlight = bb.sdk.hosts
+        .list()
+        .then((hosts) => {
+          const ids = new Set(
+            hosts
+              .filter((host) => host.machineProviderId === null && host.name === hostname)
+              .map((host) => host.id),
+          );
+          localHostIds = { ids, expiresAt: Date.now() + LOCAL_HOSTS_TTL_MS };
+          return ids;
+        })
+        .catch(() => new Set<string>())
+        .finally(() => {
+          localHostIdsInFlight = null;
+        });
+    }
+    return (await localHostIdsInFlight).has(hostId);
+  }
+
+  function invalidateRead(threadId: string): void {
+    readCache.delete(threadId);
+  }
+
+  function evictThread(threadId: string): void {
+    locationCache.delete(threadId);
+    readCache.delete(threadId);
+    lastActivePublish.delete(threadId);
+  }
+
+  async function getLocation(threadId: string): Promise<LocationCacheEntry | null> {
+    const now = Date.now();
+    const cached = locationCache.get(threadId);
+    if (cached !== undefined && now < cached.expiresAt) {
+      return cached.unavailable ? null : cached;
+    }
+    try {
+      const { storageRootPath, hostId } = await bb.sdk.threads.storageLocation({ threadId });
+      const entry: LocationCacheEntry = {
+        storageRootPath,
+        storageHostId: hostId,
+        threadHostId: null,
+        expiresAt: Date.now() + LOCATION_TTL_MS,
+      };
+      setBounded(locationCache, threadId, entry);
+      return entry;
+    } catch (error) {
+      const status = httpStatus(error);
+      // A provisioning or archived environment temporarily has no storage location.
+      if (status === 404 || status === 409) {
+        setBounded(locationCache, threadId, {
+          unavailable: true,
+          expiresAt: Date.now() + UNAVAILABLE_LOCATION_TTL_MS,
+        });
+        return null;
+      }
+      throw error;
+    }
+  }
+
   async function readIfPresent(
     rootPath: string,
     hostId: string,
@@ -207,46 +401,176 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   /** The host of the thread's environment, or the storage host when the thread has no environment. */
-  async function threadHostId(threadId: string, storageHostId: string): Promise<string> {
+  async function resolveThreadHostId(threadId: string, location: LocationCacheEntry): Promise<string> {
+    if (location.threadHostId !== null) return location.threadHostId;
     const thread = await bb.sdk.threads.get({ threadId, include: "environment" });
     const environment = "environment" in thread ? thread.environment : null;
     const hostId = (environment as { hostId?: unknown } | null)?.hostId;
-    return typeof hostId === "string" ? hostId : storageHostId;
+    const resolved = typeof hostId === "string" ? hostId : location.storageHostId;
+    location.threadHostId = resolved;
+    return resolved;
   }
+
+  async function statLocalStamp(storageRootPath: string): Promise<LocalStatStamp> {
+    const [markdown, html, done] = await Promise.all([
+      statLocalFile(path.join(storageRootPath, ANSWER_FILES.markdown)),
+      statLocalFile(path.join(storageRootPath, ANSWER_FILES.html)),
+      statLocalFile(path.join(storageRootPath, DONE_FILE)),
+    ]);
+    return { markdown, html, done };
+  }
+
+  async function loadSnapshotLocal(threadId: string, location: LocationCacheEntry): Promise<SnapshotValue> {
+    const stamp = await statLocalStamp(location.storageRootPath);
+    const cached = readCache.get(threadId);
+    if (cached?.localStamp !== undefined && sameLocalStamp(cached.localStamp, stamp)) {
+      return cached.snapshot;
+    }
+    const candidates: Array<readonly [AnswerKind, FileStatKey]> = [];
+    if (stamp.markdown !== null) candidates.push(["markdown", stamp.markdown]);
+    if (stamp.html !== null) candidates.push(["html", stamp.html]);
+    if (candidates.length === 0) {
+      const snapshot: SnapshotValue = { kind: "none" };
+      setBounded(readCache, threadId, { snapshot, expiresAt: Infinity, localStamp: stamp });
+      return snapshot;
+    }
+    const [kind, fileStat] = candidates.reduce((a, b) => (b[1].mtimeMs > a[1].mtimeMs ? b : a));
+    if (fileStat.size > MAX_BYTES) throw new Error(`${ANSWER_FILES[kind]} is larger than 5 MiB.`);
+    const [file, doneFile, hostId] = await Promise.all([
+      readLocalFile(path.join(location.storageRootPath, ANSWER_FILES[kind]), fileStat),
+      stamp.done !== null && stamp.done.size <= MAX_BYTES
+        ? readLocalFile(path.join(location.storageRootPath, DONE_FILE), stamp.done)
+        : Promise.resolve(null),
+      resolveThreadHostId(threadId, location),
+    ]);
+    if (file.sizeBytes > MAX_BYTES) throw new Error(`${ANSWER_FILES[kind]} is larger than 5 MiB.`);
+    if (!file.isUtf8) throw new Error(`${ANSWER_FILES[kind]} is not UTF-8 text.`);
+    const snapshot: SnapshotValue = {
+      kind,
+      version: `${file.sha256}:${doneFile?.sha256 ?? ""}`,
+      modifiedAtMs: file.modifiedAtMs,
+      content: file.content,
+      baseUrl: `/api/v1/threads/${encodeURIComponent(threadId)}/thread-storage/files/`,
+      storageRootPath: location.storageRootPath,
+      hostId,
+      done: doneListFromContent(doneFile?.isUtf8 ? doneFile.content : null),
+    };
+    setBounded(readCache, threadId, { snapshot, expiresAt: Infinity, localStamp: stamp });
+    return snapshot;
+  }
+
+  async function loadSnapshotRemote(threadId: string, location: LocationCacheEntry): Promise<SnapshotValue> {
+    const cached = readCache.get(threadId);
+    if (cached !== undefined && cached.localStamp === undefined && Date.now() < cached.expiresAt) {
+      return cached.snapshot;
+    }
+    const { storageRootPath, storageHostId } = location;
+    const [markdown, html, doneFile] = await Promise.all([
+      readIfPresent(storageRootPath, storageHostId, ANSWER_FILES.markdown),
+      readIfPresent(storageRootPath, storageHostId, ANSWER_FILES.html),
+      readIfPresent(storageRootPath, storageHostId, DONE_FILE),
+    ]);
+    // When both files exist, the one written last is the answer.
+    const candidates = (
+      [
+        ["markdown", markdown],
+        ["html", html],
+      ] as const
+    ).filter((entry): entry is readonly [AnswerKind, ReadFile] => entry[1] !== null);
+    if (candidates.length === 0) {
+      const snapshot: SnapshotValue = { kind: "none" };
+      setBounded(readCache, threadId, { snapshot, expiresAt: Date.now() + REMOTE_READ_TTL_MS });
+      return snapshot;
+    }
+    const [kind, file] = candidates.reduce((a, b) =>
+      (b[1].modifiedAtMs ?? 0) > (a[1].modifiedAtMs ?? 0) ? b : a,
+    );
+    if (file.contentEncoding !== "utf8") throw new Error(`${ANSWER_FILES[kind]} is not UTF-8 text.`);
+    if (file.sizeBytes > MAX_BYTES) throw new Error(`${ANSWER_FILES[kind]} is larger than 5 MiB.`);
+    const snapshot: SnapshotValue = {
+      kind,
+      version: `${file.sha256}:${doneFile?.sha256 ?? ""}`,
+      modifiedAtMs: file.modifiedAtMs ?? null,
+      content: file.content,
+      baseUrl: `/api/v1/threads/${encodeURIComponent(threadId)}/thread-storage/files/`,
+      storageRootPath,
+      hostId: await resolveThreadHostId(threadId, location),
+      done: doneList(doneFile),
+    };
+    setBounded(readCache, threadId, { snapshot, expiresAt: Date.now() + REMOTE_READ_TTL_MS });
+    return snapshot;
+  }
+
+  async function loadSnapshot(threadId: string): Promise<SnapshotValue> {
+    const existing = inFlightReads.get(threadId);
+    if (existing !== undefined) return existing;
+    const promise = (async (): Promise<SnapshotValue> => {
+      const location = await getLocation(threadId);
+      if (location === null) return { kind: "none" };
+      if (await isLocalHost(location.storageHostId)) {
+        return loadSnapshotLocal(threadId, location);
+      }
+      return loadSnapshotRemote(threadId, location);
+    })().finally(() => {
+      if (inFlightReads.get(threadId) === promise) inFlightReads.delete(threadId);
+    });
+    inFlightReads.set(threadId, promise);
+    return promise;
+  }
+
+  function publishChanged(threadId: string): void {
+    try {
+      bb.realtime.publish("answer-changed", { threadId });
+    } catch {
+      // Ignore stale handles during plugin reload.
+    }
+  }
+
+  bb.events.on("thread.idle", ({ thread }) => {
+    invalidateRead(thread.id);
+    publishChanged(thread.id);
+  });
+
+  bb.events.on("thread.active", ({ thread }) => {
+    invalidateRead(thread.id);
+  });
+
+  bb.events.on("thread.archived", ({ thread }) => {
+    evictThread(thread.id);
+  });
+
+  bb.events.on("thread.deleted", ({ thread }) => {
+    evictThread(thread.id);
+  });
+
+  bb.events.on("experimental_thread.events", async ({ thread }) => {
+    const location = locationCache.get(thread.id);
+    const cached = readCache.get(thread.id);
+    if (location !== undefined && !location.unavailable && cached?.localStamp !== undefined) {
+      try {
+        const stamp = await statLocalStamp(location.storageRootPath);
+        if (sameLocalStamp(cached.localStamp, stamp)) return;
+        invalidateRead(thread.id);
+        publishChanged(thread.id);
+        return;
+      } catch {
+        // Fall through to throttled invalidation if stat fails.
+      }
+    }
+    const now = Date.now();
+    const last = lastActivePublish.get(thread.id) ?? 0;
+    if (now - last < ACTIVE_PUBLISH_THROTTLE_MS) return;
+    setBounded(lastActivePublish, thread.id, now);
+    invalidateRead(thread.id);
+    publishChanged(thread.id);
+  });
 
   bb.rpc.register(rpcContract, {
     read: async ({ threadId, knownVersion }): Promise<Answer> => {
-      const { storageRootPath, hostId } = await bb.sdk.threads.storageLocation({ threadId });
-      const [markdown, html, doneFile] = await Promise.all([
-        readIfPresent(storageRootPath, hostId, ANSWER_FILES.markdown),
-        readIfPresent(storageRootPath, hostId, ANSWER_FILES.html),
-        readIfPresent(storageRootPath, hostId, DONE_FILE),
-      ]);
-      // When both files exist, the one written last is the answer.
-      const candidates = (
-        [
-          ["markdown", markdown],
-          ["html", html],
-        ] as const
-      ).filter((entry): entry is readonly [AnswerKind, ReadFile] => entry[1] !== null);
-      if (candidates.length === 0) return { kind: "none" };
-      const [kind, file] = candidates.reduce((a, b) =>
-        (b[1].modifiedAtMs ?? 0) > (a[1].modifiedAtMs ?? 0) ? b : a,
-      );
-      const version = `${file.sha256}:${doneFile?.sha256 ?? ""}`;
-      if (version === knownVersion) return { kind: "unchanged" };
-      if (file.contentEncoding !== "utf8") throw new Error(`${ANSWER_FILES[kind]} is not UTF-8 text.`);
-      if (file.sizeBytes > MAX_BYTES) throw new Error(`${ANSWER_FILES[kind]} is larger than 5 MiB.`);
-      return {
-        kind,
-        version,
-        modifiedAtMs: file.modifiedAtMs ?? null,
-        content: file.content,
-        baseUrl: `/api/v1/threads/${encodeURIComponent(threadId)}/thread-storage/files/`,
-        storageRootPath,
-        hostId: await threadHostId(threadId, hostId),
-        done: doneList(doneFile),
-      };
+      const snapshot = await loadSnapshot(threadId);
+      if (snapshot.kind === "none") return snapshot;
+      if (snapshot.version === knownVersion) return { kind: "unchanged" };
+      return snapshot;
     },
     markDone: async ({ threadId, heading }) => {
       const key = headingKey(heading);
@@ -258,6 +582,8 @@ export default async function plugin(bb: BbPluginApi) {
         const done = doneList(file);
         return done.includes(key) ? null : `${JSON.stringify([...done, key], null, 2)}\n`;
       });
+      invalidateRead(threadId);
+      publishChanged(threadId);
       return {};
     },
   });
