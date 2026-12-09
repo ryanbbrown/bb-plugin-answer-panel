@@ -580,12 +580,19 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
-  async function recordAnswerHistory(threadId: string, content: string, modifiedAtMs: number | null): Promise<void> {
+  async function recordAnswerHistory(
+    threadId: string,
+    content: string,
+    modifiedAtMs: number | null,
+    generation: number,
+  ): Promise<void> {
+    if ((readGeneration.get(threadId) ?? 0) !== generation) return;
     const extracted = extractAnswerSection(content);
     if (extracted === null) return;
     const recordedAtMs = modifiedAtMs !== null && modifiedAtMs > 0 ? modifiedAtMs : Date.now();
     try {
       const insertedId = await withHistoryLock(threadId, () => {
+        if ((readGeneration.get(threadId) ?? 0) !== generation) return null;
         const top = stmtTopTwo.all(threadId);
         const latest = top[0];
         const previous = top[1];
@@ -831,8 +838,8 @@ export default async function plugin(bb: BbPluginApi) {
     ]);
     if (file.sizeBytes > MAX_BYTES) throw new Error(`${ANSWER_FILES[kind]} is larger than 5 MiB.`);
     if (!file.isUtf8) throw new Error(`${ANSWER_FILES[kind]} is not UTF-8 text.`);
-    if (kind === "html") {
-      await recordAnswerHistory(threadId, file.content, file.modifiedAtMs);
+    if (kind === "html" && (readGeneration.get(threadId) ?? 0) === generation) {
+      await recordAnswerHistory(threadId, file.content, file.modifiedAtMs, generation);
     }
     const snapshot: FileSnapshot = {
       kind,
@@ -884,8 +891,8 @@ export default async function plugin(bb: BbPluginApi) {
     );
     if (file.contentEncoding !== "utf8") throw new Error(`${ANSWER_FILES[kind]} is not UTF-8 text.`);
     if (file.sizeBytes > MAX_BYTES) throw new Error(`${ANSWER_FILES[kind]} is larger than 5 MiB.`);
-    if (kind === "html") {
-      await recordAnswerHistory(threadId, file.content, file.modifiedAtMs ?? null);
+    if (kind === "html" && (readGeneration.get(threadId) ?? 0) === generation) {
+      await recordAnswerHistory(threadId, file.content, file.modifiedAtMs ?? null, generation);
     }
     const snapshot: FileSnapshot = {
       kind,

@@ -444,13 +444,12 @@ function AnswerFragment({
     if (container === null) return;
     const { body, css, links: found, slots } = prepare(html, baseUrl);
     const combinedCss = [stylesCss, css].filter((part) => part.trim() !== "").join("\n");
-    const children: Node[] = [];
+    const children: Node[] = Array.from(body.childNodes);
     if (combinedCss !== "") {
       const style = document.createElement("style");
       style.textContent = `.${scopeClass}{${combinedCss}}`;
       children.push(style);
     }
-    children.push(...Array.from(body.childNodes));
     container.replaceChildren(...children);
     const stopFit = makeColumnsResizable(container, columnWidths);
     setLinks(found.map((link, index) => ({ ...link, slot: slots[index]! })));

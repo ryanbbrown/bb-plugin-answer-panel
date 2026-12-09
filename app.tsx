@@ -257,9 +257,11 @@ function appendUniqueEntries(existing: readonly HistoryEntry[], older: readonly 
 function mergeFreshEntries(
   fresh: readonly HistoryEntry[],
   existing: readonly HistoryEntry[],
+  freshHasMore: boolean,
 ): { entries: HistoryEntry[]; keptOlder: boolean } {
-  if (fresh.length === 0) return { entries: [], keptOlder: false };
-  if (existing.length === 0) return { entries: [...fresh], keptOlder: false };
+  if (!freshHasMore || fresh.length === 0 || existing.length === 0) {
+    return { entries: [...fresh], keptOlder: false };
+  }
   const oldestFreshId = fresh[fresh.length - 1]!.id;
   // Splice existing older rows only when the fresh page reaches the previous head (no ID gap).
   if (oldestFreshId > existing[0]!.id) return { entries: [...fresh], keptOlder: false };
@@ -350,7 +352,7 @@ function useAnswerHistory(
         if (seq !== freshSeqRef.current || mountedThreadRef.current !== targetThread) return;
 
         const currentViewingId = viewingIdRef.current;
-        let merged = mergeFreshEntries(result.entries, entriesRef.current);
+        let merged = mergeFreshEntries(result.entries, entriesRef.current, result.hasMore);
         if (
           currentViewingId !== null &&
           !merged.entries.some((entry) => entry.id === currentViewingId) &&
@@ -359,7 +361,7 @@ function useAnswerHistory(
         ) {
           result = await rpc.call("history", { threadId: targetThread, limit: MAX_HISTORY_LIMIT });
           if (seq !== freshSeqRef.current || mountedThreadRef.current !== targetThread) return;
-          merged = mergeFreshEntries(result.entries, entriesRef.current);
+          merged = mergeFreshEntries(result.entries, entriesRef.current, result.hasMore);
         }
 
         loadedHistoryVersionRef.current = targetHistoryVersion;
@@ -408,8 +410,8 @@ function useAnswerHistory(
     prevHistoryVersionRef.current = historyVersion;
 
     if (!isHtml || historyCount <= 1) return;
-    const latestChanged = prevLatestId !== null && latestHistoryId !== null && latestHistoryId !== prevLatestId;
-    if (latestChanged && modeRef.current !== "latest") {
+    const latestAdvanced = prevLatestId !== null && latestHistoryId !== null && latestHistoryId > prevLatestId;
+    if (latestAdvanced && modeRef.current !== "latest") {
       setHasNewAnswer(true);
       const countDelta = Math.max(0, historyCount - prevCount);
       const limit = Math.min(
@@ -488,6 +490,7 @@ function useAnswerHistory(
   const onNewer = useCallback(() => {
     const currentViewingId = viewingIdRef.current;
     if (modeRef.current === "latest" || currentViewingId === null) return;
+    setError(null);
     const idx = entriesRef.current.findIndex((entry) => entry.id === currentViewingId);
     if (idx <= 1) {
       setMode("latest");
@@ -502,6 +505,7 @@ function useAnswerHistory(
   const onToggleAll = useCallback(() => {
     if (!isHtml || historyCount <= 1) return;
     if (modeRef.current === "all") {
+      setError(null);
       const currentViewingId = viewingIdRef.current;
       if (currentViewingId !== null && entriesRef.current.some((entry) => entry.id === currentViewingId)) {
         setMode("entry");
@@ -528,6 +532,7 @@ function useAnswerHistory(
     setMode("latest");
     setViewingId(null);
     setHasNewAnswer(false);
+    setError(null);
   }, []);
 
   const onLoadMore = useCallback(() => {
