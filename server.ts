@@ -13,12 +13,12 @@ const MAX_BYTES = 5 * 1024 * 1024;
 
 const answerSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("none") }).strict(),
-  // The answer and the done list are the same as the ones the caller already shows.
+  // The answer, done list, and history summary are the same as the ones the caller already shows.
   z.object({ kind: z.literal("unchanged") }).strict(),
   z
     .object({
       kind: z.enum(["markdown", "html"]),
-      // Changes when the answer file or the done list changes.
+      // Changes when the answer file, done list, or answer history changes.
       version: z.string(),
       modifiedAtMs: z.number().nullable(),
       content: z.string(),
@@ -30,10 +30,23 @@ const answerSchema = z.discriminatedUnion("kind", [
       hostId: z.string(),
       // Headings of "For you" topics to hide.
       done: z.array(z.string()),
+      historyCount: z.number().int().nonnegative(),
+      latestHistoryId: z.number().int().positive().nullable(),
     })
     .strict(),
 ]);
 export type Answer = z.infer<typeof answerSchema>;
+
+const historyEntrySchema = z
+  .object({
+    id: z.number().int().positive(),
+    answerHtml: z.string(),
+    stylesCss: z.string(),
+    promptPreview: z.string().nullable(),
+    recordedAtMs: z.number(),
+  })
+  .strict();
+export type HistoryEntry = z.infer<typeof historyEntrySchema>;
 
 export const rpcContract = defineRpcContract({
   read: {
@@ -44,6 +57,21 @@ export const rpcContract = defineRpcContract({
       })
       .strict(),
     output: answerSchema,
+  },
+  history: {
+    input: z
+      .object({
+        threadId: z.string().min(1).max(200),
+        limit: z.number().int().min(1).max(100).optional(),
+        beforeId: z.number().int().positive().nullable().optional(),
+      })
+      .strict(),
+    output: z
+      .object({
+        entries: z.array(historyEntrySchema),
+        hasMore: z.boolean(),
+      })
+      .strict(),
   },
   markDone: {
     input: z
@@ -82,17 +110,15 @@ interface Marker {
   text: string;
 }
 
-/**
- * Removes the "For you" topic whose <h3> text is `heading`, plus any divider <hr> that becomes redundant.
- * When no topic is left, removes the "For you" <h2> and its section divider <hr>.
- * Works on the source text, so the rest of the file keeps its formatting. Returns null when the topic is absent.
- */
-function removeTopic(content: string, heading: string): string | null {
-  // Blank out comments and non-rendered blocks so that tags inside them do not count. Offsets stay the same.
-  const masked = content.replace(
+/** Blank out comments and non-rendered blocks while keeping source offsets unchanged. */
+function maskNonRendered(content: string): string {
+  return content.replace(
     /<!--[\s\S]*?-->|<(style|script|template|noscript)\b[\s\S]*?<\/\1\s*>/gi,
     (match) => " ".repeat(match.length),
   );
+}
+
+function findMarkers(masked: string, contentLength: number): Marker[] {
   const markers: Marker[] = [];
   for (const match of masked.matchAll(/<(h[23])\b[^>]*>([\s\S]*?)<\/\1\s*>|<hr\b[^>]*>|<\/body\s*>/gi)) {
     const start = match.index;
@@ -100,7 +126,85 @@ function removeTopic(content: string, heading: string): string | null {
     const tag = match[1] ? (match[1].toLowerCase() as "h2" | "h3") : /^<hr/i.test(match[0]) ? "hr" : "end";
     markers.push({ tag, start, end, text: match[2] ? headingKey(htmlText(match[2])) : "" });
   }
-  markers.push({ tag: "end", start: content.length, end: content.length, text: "" });
+  markers.push({ tag: "end", start: contentLength, end: contentLength, text: "" });
+  return markers;
+}
+
+/** Concatenates all non-commented <style> blocks in an HTML answer. */
+export function extractStylesCss(content: string): string {
+  const parts: string[] = [];
+  for (const match of content.matchAll(/<!--[\s\S]*?-->|<style\b[^>]*>([\s\S]*?)<\/style\s*>/gi)) {
+    if (match[1] === undefined) continue;
+    const css = match[1].trim();
+    if (css !== "") parts.push(css);
+  }
+  return parts.join("\n");
+}
+
+export interface ExtractedAnswerSection {
+  answerHtml: string;
+  answerHash: string;
+  stylesCss: string;
+}
+
+/**
+ * Extracts the inner HTML of the top <h2>Answer</h2> section, excluding a trailing section-divider <hr>
+ * right before the next <h2>. Returns null when the section is absent or empty.
+ */
+export function extractAnswerSection(content: string): ExtractedAnswerSection | null {
+  const masked = maskNonRendered(content);
+  const markers = findMarkers(masked, content.length);
+  const answerIndex = markers.findIndex((marker) => marker.tag === "h2" && marker.text.toLowerCase() === "answer");
+  if (answerIndex < 0) return null;
+
+  let sectionEnd = answerIndex + 1;
+  while (markers[sectionEnd]!.tag !== "h2" && markers[sectionEnd]!.tag !== "end") sectionEnd++;
+
+  const hasNextH2 = markers[sectionEnd]!.tag === "h2";
+  const beforeEnd = sectionEnd - 1 > answerIndex ? markers[sectionEnd - 1]! : null;
+  const trailingRule =
+    hasNextH2 && beforeEnd?.tag === "hr" && masked.slice(beforeEnd.end, markers[sectionEnd]!.start).trim() === ""
+      ? beforeEnd
+      : null;
+
+  const bodyStart = markers[answerIndex]!.end;
+  const bodyEnd = (trailingRule ?? markers[sectionEnd]!).start;
+  if (masked.slice(bodyStart, bodyEnd).trim() === "") return null;
+
+  const answerHtml = content.slice(bodyStart, bodyEnd).trim();
+  if (answerHtml === "") return null;
+
+  const normalized = answerHtml.replace(/\r\n?/g, "\n").trim();
+  const answerHash = createHash("sha256").update(normalized, "utf8").digest("hex");
+  return {
+    answerHtml,
+    answerHash,
+    stylesCss: extractStylesCss(content),
+  };
+}
+
+const PROMPT_PREVIEW_MAX_CHARS = 240;
+
+/** First non-empty line, whitespace-collapsed, trimmed, capped at PROMPT_PREVIEW_MAX_CHARS. */
+export function formatPromptPreview(text: string): string | null {
+  for (const line of text.split(/\r?\n/)) {
+    const cleaned = headingKey(line);
+    if (cleaned === "") continue;
+    return cleaned.length > PROMPT_PREVIEW_MAX_CHARS
+      ? `${cleaned.slice(0, PROMPT_PREVIEW_MAX_CHARS - 1).trimEnd()}…`
+      : cleaned;
+  }
+  return null;
+}
+
+/**
+ * Removes the "For you" topic whose <h3> text is `heading`, plus any divider <hr> that becomes redundant.
+ * When no topic is left, removes the "For you" <h2> and its section divider <hr>.
+ * Works on the source text, so the rest of the file keeps its formatting. Returns null when the topic is absent.
+ */
+function removeTopic(content: string, heading: string): string | null {
+  const masked = maskNonRendered(content);
+  const markers = findMarkers(masked, content.length);
 
   const onlyGap = (a: Marker, b: Marker): boolean => masked.slice(a.end, b.start).trim() === "";
 
@@ -174,6 +278,41 @@ const REMOTE_READ_TTL_MS = 2_000;
 const LOCAL_HOSTS_TTL_MS = 300_000;
 const ACTIVE_PUBLISH_THROTTLE_MS = 2_500;
 const MAX_CACHED_THREADS = 200;
+const MAX_HISTORY_PER_THREAD = 100;
+const DEFAULT_HISTORY_LIMIT = 20;
+
+export const HISTORY_MIGRATIONS = [
+  `CREATE TABLE IF NOT EXISTS answer_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    thread_id TEXT NOT NULL,
+    answer_hash TEXT NOT NULL,
+    answer_html TEXT NOT NULL,
+    styles_css TEXT NOT NULL,
+    prompt_preview TEXT,
+    recorded_at_ms INTEGER NOT NULL,
+    finalized INTEGER NOT NULL DEFAULT 0
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_answer_history_thread_id ON answer_history (thread_id, id DESC)`,
+];
+
+interface HistoryTopRow {
+  id: number;
+  answer_hash: string;
+  finalized: number;
+}
+
+interface HistorySummaryRow {
+  count: number;
+  latest_id: number | null;
+}
+
+interface HistoryEntryRow {
+  id: number;
+  answer_html: string;
+  styles_css: string;
+  prompt_preview: string | null;
+  recorded_at_ms: number;
+}
 
 interface FileStatKey {
   mtimeMs: number;
@@ -195,9 +334,18 @@ interface UnavailableLocationEntry {
 
 type CachedLocation = LocationCacheEntry | UnavailableLocationEntry;
 
-type SnapshotValue =
+type FileSnapshot =
   | { kind: "none" }
-  | Exclude<Answer, { kind: "none" } | { kind: "unchanged" }>;
+  | {
+      kind: AnswerKind;
+      baseVersion: string;
+      modifiedAtMs: number | null;
+      content: string;
+      baseUrl: string;
+      storageRootPath: string;
+      hostId: string;
+      done: string[];
+    };
 
 interface LocalStatStamp {
   markdown: FileStatKey | null;
@@ -206,7 +354,7 @@ interface LocalStatStamp {
 }
 
 interface CachedRead {
-  snapshot: SnapshotValue;
+  snapshot: FileSnapshot;
   expiresAt: number;
   localStamp?: LocalStatStamp;
 }
@@ -286,10 +434,172 @@ function doneListFromContent(content: string | null): string[] {
 }
 
 export default async function plugin(bb: BbPluginApi) {
+  const db = bb.storage.database();
+  bb.storage.migrate(db, HISTORY_MIGRATIONS);
+
+  const stmtTopTwo = db.prepare<[string], HistoryTopRow>(
+    `SELECT id, answer_hash, finalized FROM answer_history WHERE thread_id = ? ORDER BY id DESC LIMIT 2`,
+  );
+  const stmtSummary = db.prepare<[string], HistorySummaryRow>(
+    `SELECT COUNT(*) AS count, MAX(id) AS latest_id FROM answer_history WHERE thread_id = ?`,
+  );
+  const stmtInsert = db.prepare<[string, string, string, string, string | null, number, number]>(
+    `INSERT INTO answer_history (
+      thread_id, answer_hash, answer_html, styles_css, prompt_preview, recorded_at_ms, finalized
+    ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+  );
+  const stmtUpdateOpen = db.prepare<[string, string, string, number, number]>(
+    `UPDATE answer_history SET answer_hash = ?, answer_html = ?, styles_css = ?, recorded_at_ms = ? WHERE id = ?`,
+  );
+  const stmtDeleteById = db.prepare<[number]>(`DELETE FROM answer_history WHERE id = ?`);
+  const stmtFinalizeThread = db.prepare<[string]>(
+    `UPDATE answer_history SET finalized = 1 WHERE thread_id = ? AND finalized = 0`,
+  );
+  const stmtPruneThread = db.prepare<[string, string, number]>(
+    `DELETE FROM answer_history
+     WHERE thread_id = ?
+       AND id NOT IN (SELECT id FROM answer_history WHERE thread_id = ? ORDER BY id DESC LIMIT ?)`,
+  );
+  const stmtDeleteThread = db.prepare<[string]>(`DELETE FROM answer_history WHERE thread_id = ?`);
+  const stmtListLatest = db.prepare<[string, number], HistoryEntryRow>(
+    `SELECT id, answer_html, styles_css, prompt_preview, recorded_at_ms
+     FROM answer_history
+     WHERE thread_id = ?
+     ORDER BY id DESC
+     LIMIT ?`,
+  );
+  const stmtListBefore = db.prepare<[string, number, number], HistoryEntryRow>(
+    `SELECT id, answer_html, styles_css, prompt_preview, recorded_at_ms
+     FROM answer_history
+     WHERE thread_id = ? AND id < ?
+     ORDER BY id DESC
+     LIMIT ?`,
+  );
+  const insertAndPrune = db.transaction(
+    (
+      threadId: string,
+      answerHash: string,
+      answerHtml: string,
+      stylesCss: string,
+      promptPreview: string | null,
+      recordedAtMs: number,
+    ) => {
+      stmtInsert.run(threadId, answerHash, answerHtml, stylesCss, promptPreview, recordedAtMs, 0);
+      stmtPruneThread.run(threadId, threadId, MAX_HISTORY_PER_THREAD);
+    },
+  );
+
   const locationCache = new Map<string, CachedLocation>();
   const readCache = new Map<string, CachedRead>();
-  const inFlightReads = new Map<string, Promise<SnapshotValue>>();
+  const inFlightReads = new Map<string, Promise<FileSnapshot>>();
   const lastActivePublish = new Map<string, number>();
+  const historyLocks = new Map<string, Promise<void>>();
+
+  function withHistoryLock<T>(threadId: string, fn: () => Promise<T> | T): Promise<T> {
+    const previous = historyLocks.get(threadId) ?? Promise.resolve();
+    const run = previous.then(fn, fn);
+    const tail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    historyLocks.set(threadId, tail);
+    void tail.finally(() => {
+      if (historyLocks.get(threadId) === tail) historyLocks.delete(threadId);
+    });
+    return run;
+  }
+
+  async function latestUserPromptPreview(threadId: string): Promise<string | null> {
+    try {
+      const events = await bb.sdk.threads.events.list({
+        threadId,
+        types: ["client/turn/requested"],
+        order: "desc",
+        limit: "20",
+      });
+      for (const event of events) {
+        if (event.type !== "client/turn/requested") continue;
+        if (event.data.initiator !== "user") continue;
+        for (const block of event.data.input) {
+          if (block.type !== "text" || block.visibility === "agent-only") continue;
+          const preview = formatPromptPreview(block.text);
+          if (preview !== null) return preview;
+        }
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  function recordAnswerHistory(threadId: string, content: string, modifiedAtMs: number | null): Promise<void> {
+    const extracted = extractAnswerSection(content);
+    if (extracted === null) return Promise.resolve();
+    const recordedAtMs = modifiedAtMs !== null && modifiedAtMs > 0 ? modifiedAtMs : Date.now();
+    return withHistoryLock(threadId, async () => {
+      const top = stmtTopTwo.all(threadId);
+      const latest = top[0];
+      const previous = top[1];
+      if (latest !== undefined && latest.answer_hash === extracted.answerHash) return;
+      if (latest !== undefined && latest.finalized === 0) {
+        if (previous !== undefined && previous.answer_hash === extracted.answerHash) {
+          stmtDeleteById.run(latest.id);
+          return;
+        }
+        stmtUpdateOpen.run(extracted.answerHash, extracted.answerHtml, extracted.stylesCss, recordedAtMs, latest.id);
+        return;
+      }
+      const promptPreview = await latestUserPromptPreview(threadId);
+      insertAndPrune(
+        threadId,
+        extracted.answerHash,
+        extracted.answerHtml,
+        extracted.stylesCss,
+        promptPreview,
+        recordedAtMs,
+      );
+    });
+  }
+
+  function finalizeHistory(threadId: string): Promise<void> {
+    return withHistoryLock(threadId, () => {
+      stmtFinalizeThread.run(threadId);
+    });
+  }
+
+  function deleteHistory(threadId: string): Promise<void> {
+    return withHistoryLock(threadId, () => {
+      stmtDeleteThread.run(threadId);
+    });
+  }
+
+  function getHistorySummary(threadId: string): { historyCount: number; latestHistoryId: number | null } {
+    const row = stmtSummary.get(threadId);
+    return {
+      historyCount: row?.count ?? 0,
+      latestHistoryId: row?.latest_id ?? null,
+    };
+  }
+
+  function listHistory(
+    threadId: string,
+    limit: number,
+    beforeId: number | null,
+  ): { entries: HistoryEntry[]; hasMore: boolean } {
+    const rows =
+      beforeId === null
+        ? stmtListLatest.all(threadId, limit + 1)
+        : stmtListBefore.all(threadId, beforeId, limit + 1);
+    const hasMore = rows.length > limit;
+    const entries = rows.slice(0, limit).map((row) => ({
+      id: row.id,
+      answerHtml: row.answer_html,
+      stylesCss: row.styles_css,
+      promptPreview: row.prompt_preview,
+      recordedAtMs: row.recorded_at_ms,
+    }));
+    return { entries, hasMore };
+  }
 
   const hostname = os.hostname();
   let localHostIds: { ids: Set<string>; expiresAt: number } | null = null;
@@ -420,7 +730,7 @@ export default async function plugin(bb: BbPluginApi) {
     return { markdown, html, done };
   }
 
-  async function loadSnapshotLocal(threadId: string, location: LocationCacheEntry): Promise<SnapshotValue> {
+  async function loadSnapshotLocal(threadId: string, location: LocationCacheEntry): Promise<FileSnapshot> {
     const stamp = await statLocalStamp(location.storageRootPath);
     const cached = readCache.get(threadId);
     if (cached?.localStamp !== undefined && sameLocalStamp(cached.localStamp, stamp)) {
@@ -430,7 +740,7 @@ export default async function plugin(bb: BbPluginApi) {
     if (stamp.markdown !== null) candidates.push(["markdown", stamp.markdown]);
     if (stamp.html !== null) candidates.push(["html", stamp.html]);
     if (candidates.length === 0) {
-      const snapshot: SnapshotValue = { kind: "none" };
+      const snapshot: FileSnapshot = { kind: "none" };
       setBounded(readCache, threadId, { snapshot, expiresAt: Infinity, localStamp: stamp });
       return snapshot;
     }
@@ -445,9 +755,12 @@ export default async function plugin(bb: BbPluginApi) {
     ]);
     if (file.sizeBytes > MAX_BYTES) throw new Error(`${ANSWER_FILES[kind]} is larger than 5 MiB.`);
     if (!file.isUtf8) throw new Error(`${ANSWER_FILES[kind]} is not UTF-8 text.`);
-    const snapshot: SnapshotValue = {
+    if (kind === "html") {
+      await recordAnswerHistory(threadId, file.content, file.modifiedAtMs);
+    }
+    const snapshot: FileSnapshot = {
       kind,
-      version: `${file.sha256}:${doneFile?.sha256 ?? ""}`,
+      baseVersion: `${file.sha256}:${doneFile?.sha256 ?? ""}`,
       modifiedAtMs: file.modifiedAtMs,
       content: file.content,
       baseUrl: `/api/v1/threads/${encodeURIComponent(threadId)}/thread-storage/files/`,
@@ -459,7 +772,7 @@ export default async function plugin(bb: BbPluginApi) {
     return snapshot;
   }
 
-  async function loadSnapshotRemote(threadId: string, location: LocationCacheEntry): Promise<SnapshotValue> {
+  async function loadSnapshotRemote(threadId: string, location: LocationCacheEntry): Promise<FileSnapshot> {
     const cached = readCache.get(threadId);
     if (cached !== undefined && cached.localStamp === undefined && Date.now() < cached.expiresAt) {
       return cached.snapshot;
@@ -478,7 +791,7 @@ export default async function plugin(bb: BbPluginApi) {
       ] as const
     ).filter((entry): entry is readonly [AnswerKind, ReadFile] => entry[1] !== null);
     if (candidates.length === 0) {
-      const snapshot: SnapshotValue = { kind: "none" };
+      const snapshot: FileSnapshot = { kind: "none" };
       setBounded(readCache, threadId, { snapshot, expiresAt: Date.now() + REMOTE_READ_TTL_MS });
       return snapshot;
     }
@@ -487,9 +800,12 @@ export default async function plugin(bb: BbPluginApi) {
     );
     if (file.contentEncoding !== "utf8") throw new Error(`${ANSWER_FILES[kind]} is not UTF-8 text.`);
     if (file.sizeBytes > MAX_BYTES) throw new Error(`${ANSWER_FILES[kind]} is larger than 5 MiB.`);
-    const snapshot: SnapshotValue = {
+    if (kind === "html") {
+      await recordAnswerHistory(threadId, file.content, file.modifiedAtMs ?? null);
+    }
+    const snapshot: FileSnapshot = {
       kind,
-      version: `${file.sha256}:${doneFile?.sha256 ?? ""}`,
+      baseVersion: `${file.sha256}:${doneFile?.sha256 ?? ""}`,
       modifiedAtMs: file.modifiedAtMs ?? null,
       content: file.content,
       baseUrl: `/api/v1/threads/${encodeURIComponent(threadId)}/thread-storage/files/`,
@@ -501,10 +817,10 @@ export default async function plugin(bb: BbPluginApi) {
     return snapshot;
   }
 
-  async function loadSnapshot(threadId: string): Promise<SnapshotValue> {
+  async function loadSnapshot(threadId: string): Promise<FileSnapshot> {
     const existing = inFlightReads.get(threadId);
     if (existing !== undefined) return existing;
-    const promise = (async (): Promise<SnapshotValue> => {
+    const promise = (async (): Promise<FileSnapshot> => {
       const location = await getLocation(threadId);
       if (location === null) return { kind: "none" };
       if (await isLocalHost(location.storageHostId)) {
@@ -526,13 +842,32 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
+  async function onTurnEnded(threadId: string): Promise<void> {
+    invalidateRead(threadId);
+    try {
+      await loadSnapshot(threadId);
+    } catch {
+      // Ignore unavailable or oversized answer files during background capture.
+    }
+    try {
+      await finalizeHistory(threadId);
+    } catch {
+      // Ignore closed database handles during plugin reload.
+    }
+    publishChanged(threadId);
+  }
+
   bb.events.on("thread.idle", ({ thread }) => {
-    invalidateRead(thread.id);
-    publishChanged(thread.id);
+    void onTurnEnded(thread.id);
+  });
+
+  bb.events.on("thread.failed", ({ thread }) => {
+    void onTurnEnded(thread.id);
   });
 
   bb.events.on("thread.active", ({ thread }) => {
     invalidateRead(thread.id);
+    void finalizeHistory(thread.id).catch(() => {});
   });
 
   bb.events.on("thread.archived", ({ thread }) => {
@@ -541,6 +876,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   bb.events.on("thread.deleted", ({ thread }) => {
     evictThread(thread.id);
+    void deleteHistory(thread.id).catch(() => {});
   });
 
   bb.events.on("experimental_thread.events", async ({ thread }) => {
@@ -569,8 +905,30 @@ export default async function plugin(bb: BbPluginApi) {
     read: async ({ threadId, knownVersion }): Promise<Answer> => {
       const snapshot = await loadSnapshot(threadId);
       if (snapshot.kind === "none") return snapshot;
-      if (snapshot.version === knownVersion) return { kind: "unchanged" };
-      return snapshot;
+      const history =
+        snapshot.kind === "html"
+          ? getHistorySummary(threadId)
+          : { historyCount: 0, latestHistoryId: null };
+      const version =
+        snapshot.kind === "html"
+          ? `${snapshot.baseVersion}:${history.latestHistoryId ?? 0}:${history.historyCount}`
+          : snapshot.baseVersion;
+      if (version === knownVersion) return { kind: "unchanged" };
+      return {
+        kind: snapshot.kind,
+        version,
+        modifiedAtMs: snapshot.modifiedAtMs,
+        content: snapshot.content,
+        baseUrl: snapshot.baseUrl,
+        storageRootPath: snapshot.storageRootPath,
+        hostId: snapshot.hostId,
+        done: snapshot.done,
+        historyCount: history.historyCount,
+        latestHistoryId: history.latestHistoryId,
+      };
+    },
+    history: async ({ threadId, limit, beforeId }) => {
+      return listHistory(threadId, limit ?? DEFAULT_HISTORY_LIMIT, beforeId ?? null);
     },
     markDone: async ({ threadId, heading }) => {
       const key = headingKey(heading);

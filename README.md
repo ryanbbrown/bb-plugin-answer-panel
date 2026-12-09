@@ -32,6 +32,12 @@ Both writes check the SHA-256 that was read and read again when the agent change
 
 The pane hides each "For you" topic whose heading is in `answer-done.json`, also when the agent writes the topic again. When all topics are hidden, it also hides the "For you" heading and its `<hr>`. The agent reads `answer-done.json` to leave those topics out.
 
+## Answer history
+
+For HTML answers with a top `<h2>Answer</h2>` section, the server saves up to the latest 100 versions of that section in the plugin's SQLite database, along with the page's `<style>` blocks, capture time, and the first line of the latest user message. It captures updates on `thread.idle`, `thread.failed`, and reads, collapses edits made within the same turn, skips unchanged answers (such as `For you` or `Running` updates), and removes a thread's history when the thread is deleted.
+
+When more than one version exists, `<h2>Answer</h2>` shows `‹`, the current position, `›`, and `All`. Stepping with `‹` and `›` replaces only the `Answer` body and shows a single-line timestamp and prompt preview banner while keeping `For you` and `Running` live below. `All` shows a scrollable newest-first feed of past answers. If a new answer arrives while browsing history, the pane keeps your current view and shows a `New answer` button to jump to latest.
+
 ## Updates
 
 While the tab is open and the window is visible, it asks the server once a second for the SHA-256 of the answer file and of `answer-done.json`, and reloads only when one changes. The pane keeps its scroll position when the answer changes.

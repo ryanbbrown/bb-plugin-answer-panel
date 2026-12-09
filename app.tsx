@@ -8,14 +8,16 @@ import {
   useRealtimeConnectionState,
   useRpc,
 } from "@get-bb/plugin-sdk/app";
-import { NativeHtml } from "./native-html";
-import type { Answer, rpcContract } from "./server";
+import { NativeHtml, type AnswerHistoryController } from "./native-html";
+import type { Answer, HistoryEntry, rpcContract } from "./server";
 
 const FALLBACK_POLL_MS = 15_000;
 const UNCACHED_DEBOUNCE_MS = 60;
 const CACHED_REVALIDATE_MS = 120;
 const MAX_CACHED_ANSWERS = 64;
 const UNDO_MS = 5000;
+const HISTORY_PAGE_SIZE = 20;
+const MAX_HISTORY_LIMIT = 100;
 const NO_DONE: readonly string[] = [];
 
 type Shown = Exclude<Answer, { kind: "none" } | { kind: "unchanged" }>;
@@ -239,11 +241,359 @@ function UndoBar({ pending, error, undo }: { pending: string[]; error: string | 
   );
 }
 
+function appendUniqueEntries(existing: readonly HistoryEntry[], older: readonly HistoryEntry[]): HistoryEntry[] {
+  if (older.length === 0) return [...existing];
+  const seen = new Set(existing.map((entry) => entry.id));
+  const next = [...existing];
+  for (const entry of older) {
+    if (!seen.has(entry.id)) {
+      seen.add(entry.id);
+      next.push(entry);
+    }
+  }
+  return next;
+}
+
+/** Manages browsing past versions of the top Answer section without losing live sections below. */
+function useAnswerHistory(
+  threadId: string,
+  isHtml: boolean,
+  historyCount: number,
+  latestHistoryId: number | null,
+  answerVersion: string | null,
+): AnswerHistoryController {
+  const rpc = useRpc<typeof rpcContract>();
+  const [mode, setMode] = useState<"latest" | "entry" | "all">("latest");
+  const [entries, setEntries] = useState<HistoryEntry[]>([]);
+  const [hasMore, setHasMore] = useState(false);
+  const [viewingId, setViewingId] = useState<number | null>(null);
+  const [hasNewAnswer, setHasNewAnswer] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const mountedThreadRef = useRef(threadId);
+  const requestSeqRef = useRef(0);
+  const entriesRef = useRef(entries);
+  entriesRef.current = entries;
+  const modeRef = useRef(mode);
+  modeRef.current = mode;
+  const viewingIdRef = useRef(viewingId);
+  viewingIdRef.current = viewingId;
+
+  const prevThreadRef = useRef(threadId);
+  const prevLatestIdRef = useRef<number | null>(latestHistoryId);
+  const prevVersionRef = useRef<string | null>(answerVersion);
+  const loadedVersionRef = useRef<string | null>(null);
+
+  // Reset history view state immediately when switching threads.
+  if (prevThreadRef.current !== threadId) {
+    prevThreadRef.current = threadId;
+    mountedThreadRef.current = threadId;
+    requestSeqRef.current += 1;
+    prevLatestIdRef.current = latestHistoryId;
+    prevVersionRef.current = answerVersion;
+    loadedVersionRef.current = null;
+    setMode("latest");
+    setEntries([]);
+    setHasMore(false);
+    setViewingId(null);
+    setHasNewAnswer(false);
+    setLoading(false);
+    setLoadingMore(false);
+    setError(null);
+  }
+
+  useEffect(() => {
+    mountedThreadRef.current = threadId;
+  }, [threadId]);
+
+  const fetchFresh = useCallback(
+    async (
+      limit: number,
+      onLoaded?: (loaded: HistoryEntry[]) => void,
+    ): Promise<void> => {
+      const seq = ++requestSeqRef.current;
+      const targetThread = threadId;
+      const targetVersion = prevVersionRef.current;
+      setLoading(true);
+      setLoadingMore(false);
+      setError(null);
+      try {
+        const result = await rpc.call("history", { threadId: targetThread, limit });
+        if (seq !== requestSeqRef.current || mountedThreadRef.current !== targetThread) return;
+        loadedVersionRef.current = targetVersion;
+        setEntries(result.entries);
+        setHasMore(result.hasMore);
+        const currentViewingId = viewingIdRef.current;
+        if (currentViewingId !== null && !result.entries.some((entry) => entry.id === currentViewingId)) {
+          setViewingId(null);
+          if (modeRef.current === "entry") {
+            setMode("latest");
+            setHasNewAnswer(false);
+          }
+        }
+        onLoaded?.(result.entries);
+      } catch (cause) {
+        if (seq !== requestSeqRef.current || mountedThreadRef.current !== targetThread) return;
+        setError(`Cannot load history: ${cause instanceof Error ? cause.message : String(cause)}`);
+      } finally {
+        if (seq === requestSeqRef.current && mountedThreadRef.current === targetThread) {
+          setLoading(false);
+        }
+      }
+    },
+    [rpc, threadId],
+  );
+
+  // Return to latest if history drops to 0-1 entries or the answer switches to Markdown.
+  useEffect(() => {
+    if (!isHtml || historyCount <= 1) {
+      setMode("latest");
+      setViewingId(null);
+      setHasNewAnswer(false);
+      setError(null);
+    }
+  }, [isHtml, historyCount]);
+
+  // Keep current view when a new answer arrives while browsing; refresh entries and surface "New answer".
+  useEffect(() => {
+    const prevLatestId = prevLatestIdRef.current;
+    const prevVersion = prevVersionRef.current;
+    prevLatestIdRef.current = latestHistoryId;
+    prevVersionRef.current = answerVersion;
+
+    if (!isHtml || historyCount <= 1) return;
+    const latestChanged = prevLatestId !== null && latestHistoryId !== null && latestHistoryId !== prevLatestId;
+    if (latestChanged && modeRef.current !== "latest") {
+      setHasNewAnswer(true);
+      const limit = Math.min(MAX_HISTORY_LIMIT, Math.max(HISTORY_PAGE_SIZE, entriesRef.current.length + 5));
+      void fetchFresh(limit);
+      return;
+    }
+    if (modeRef.current === "all" && prevVersion !== null && answerVersion !== prevVersion) {
+      const limit = Math.min(MAX_HISTORY_LIMIT, Math.max(HISTORY_PAGE_SIZE, entriesRef.current.length));
+      void fetchFresh(limit);
+    }
+  }, [isHtml, historyCount, latestHistoryId, answerVersion, fetchFresh]);
+
+  const onOlder = useCallback(() => {
+    if (!isHtml || historyCount <= 1) return;
+    const currentEntries = entriesRef.current;
+    if (modeRef.current === "latest" || (modeRef.current === "all" && viewingIdRef.current === null)) {
+      if (
+        currentEntries.length >= 2 &&
+        (latestHistoryId === null || currentEntries[0]!.id === latestHistoryId)
+      ) {
+        setMode("entry");
+        setViewingId(currentEntries[1]!.id);
+        return;
+      }
+      const limit = Math.min(MAX_HISTORY_LIMIT, Math.max(HISTORY_PAGE_SIZE, currentEntries.length));
+      void fetchFresh(limit, (loaded) => {
+        if (loaded.length >= 2) {
+          setMode("entry");
+          setViewingId(loaded[1]!.id);
+        }
+      });
+      return;
+    }
+
+    const idx = currentEntries.findIndex((entry) => entry.id === viewingIdRef.current);
+    if (idx >= 0 && idx + 1 < currentEntries.length) {
+      setMode("entry");
+      setViewingId(currentEntries[idx + 1]!.id);
+      return;
+    }
+    if (!hasMore || currentEntries.length === 0) return;
+
+    const seq = ++requestSeqRef.current;
+    const targetThread = threadId;
+    const beforeId = currentEntries[currentEntries.length - 1]!.id;
+    setLoading(true);
+    setError(null);
+    void rpc
+      .call("history", { threadId: targetThread, limit: HISTORY_PAGE_SIZE, beforeId })
+      .then((result) => {
+        if (seq !== requestSeqRef.current || mountedThreadRef.current !== targetThread) return;
+        setEntries((prev) => appendUniqueEntries(prev, result.entries));
+        setHasMore(result.hasMore);
+        if (result.entries.length > 0) {
+          setMode("entry");
+          setViewingId(result.entries[0]!.id);
+        }
+      })
+      .catch((cause) => {
+        if (seq !== requestSeqRef.current || mountedThreadRef.current !== targetThread) return;
+        setError(`Cannot load older answers: ${cause instanceof Error ? cause.message : String(cause)}`);
+      })
+      .finally(() => {
+        if (seq === requestSeqRef.current && mountedThreadRef.current === targetThread) {
+          setLoading(false);
+        }
+      });
+  }, [fetchFresh, hasMore, historyCount, isHtml, latestHistoryId, rpc, threadId]);
+
+  const onNewer = useCallback(() => {
+    if (modeRef.current === "latest") return;
+    if (modeRef.current === "all") {
+      const currentViewingId = viewingIdRef.current;
+      if (currentViewingId === null) {
+        setMode("latest");
+        setHasNewAnswer(false);
+        return;
+      }
+      const idx = entriesRef.current.findIndex((entry) => entry.id === currentViewingId);
+      if (idx <= 1) {
+        setMode("latest");
+        setViewingId(null);
+        setHasNewAnswer(false);
+      } else {
+        setMode("entry");
+        setViewingId(entriesRef.current[idx - 1]!.id);
+      }
+      return;
+    }
+    const idx = entriesRef.current.findIndex((entry) => entry.id === viewingIdRef.current);
+    if (idx <= 1) {
+      setMode("latest");
+      setViewingId(null);
+      setHasNewAnswer(false);
+    } else {
+      setViewingId(entriesRef.current[idx - 1]!.id);
+    }
+  }, []);
+
+  const onToggleAll = useCallback(() => {
+    if (!isHtml || historyCount <= 1) return;
+    if (modeRef.current === "all") {
+      const currentViewingId = viewingIdRef.current;
+      if (currentViewingId !== null && entriesRef.current.some((entry) => entry.id === currentViewingId)) {
+        setMode("entry");
+      } else {
+        setMode("latest");
+        setViewingId(null);
+        setHasNewAnswer(false);
+      }
+      return;
+    }
+    setMode("all");
+    const currentEntries = entriesRef.current;
+    const needsRefresh =
+      currentEntries.length === 0 ||
+      loadedVersionRef.current !== prevVersionRef.current ||
+      (latestHistoryId !== null && currentEntries[0]?.id !== latestHistoryId);
+    if (needsRefresh) {
+      const limit = Math.min(MAX_HISTORY_LIMIT, Math.max(HISTORY_PAGE_SIZE, currentEntries.length));
+      void fetchFresh(limit);
+    }
+  }, [fetchFresh, historyCount, isHtml, latestHistoryId]);
+
+  const onJumpLatest = useCallback(() => {
+    setMode("latest");
+    setViewingId(null);
+    setHasNewAnswer(false);
+  }, []);
+
+  const onLoadMore = useCallback(() => {
+    const currentEntries = entriesRef.current;
+    if (!hasMore || loadingMore || currentEntries.length === 0) return;
+    const seq = ++requestSeqRef.current;
+    const targetThread = threadId;
+    const beforeId = currentEntries[currentEntries.length - 1]!.id;
+    setLoadingMore(true);
+    setError(null);
+    void rpc
+      .call("history", { threadId: targetThread, limit: HISTORY_PAGE_SIZE, beforeId })
+      .then((result) => {
+        if (seq !== requestSeqRef.current || mountedThreadRef.current !== targetThread) return;
+        setEntries((prev) => appendUniqueEntries(prev, result.entries));
+        setHasMore(result.hasMore);
+      })
+      .catch((cause) => {
+        if (seq !== requestSeqRef.current || mountedThreadRef.current !== targetThread) return;
+        setError(`Cannot load older answers: ${cause instanceof Error ? cause.message : String(cause)}`);
+      })
+      .finally(() => {
+        if (seq === requestSeqRef.current && mountedThreadRef.current === targetThread) {
+          setLoadingMore(false);
+        }
+      });
+  }, [hasMore, loadingMore, rpc, threadId]);
+
+  const totalCount = isHtml ? Math.max(historyCount, entries.length) : 0;
+  const viewingIndex = viewingId !== null ? entries.findIndex((entry) => entry.id === viewingId) : -1;
+  const activeEntry = mode === "entry" && viewingIndex >= 0 ? entries[viewingIndex]! : null;
+
+  let position = totalCount;
+  let canOlder = totalCount > 1;
+  let canNewer = false;
+  if (mode === "entry" && viewingIndex >= 0) {
+    position = Math.max(1, totalCount - viewingIndex);
+    canOlder = viewingIndex + 1 < entries.length || hasMore;
+    canNewer = viewingIndex > 0;
+  } else if (mode === "all" && viewingIndex >= 0) {
+    position = Math.max(1, totalCount - viewingIndex);
+    canOlder = viewingIndex + 1 < entries.length || hasMore;
+    canNewer = viewingIndex > 0;
+  }
+
+  return useMemo(
+    () => ({
+      mode,
+      totalCount,
+      position,
+      canOlder,
+      canNewer,
+      hasNewAnswer,
+      entries,
+      activeEntry,
+      latestHistoryId,
+      hasMore,
+      loading,
+      loadingMore,
+      error,
+      onOlder,
+      onNewer,
+      onToggleAll,
+      onJumpLatest,
+      onLoadMore,
+    }),
+    [
+      mode,
+      totalCount,
+      position,
+      canOlder,
+      canNewer,
+      hasNewAnswer,
+      entries,
+      activeEntry,
+      latestHistoryId,
+      hasMore,
+      loading,
+      loadingMore,
+      error,
+      onOlder,
+      onNewer,
+      onToggleAll,
+      onJumpLatest,
+      onLoadMore,
+    ],
+  );
+}
+
 function AnswerTab({ threadId }: { threadId: string }) {
   const state = useAnswer(threadId);
   const navigate = useBbNavigate();
   const shown = state.kind === "shown" ? state.answer : null;
   const done = useDoneTopics(threadId, shown?.version ?? null, shown?.done ?? NO_DONE);
+  const history = useAnswerHistory(
+    threadId,
+    shown?.kind === "html",
+    shown?.kind === "html" ? shown.historyCount : 0,
+    shown?.kind === "html" ? shown.latestHistoryId : null,
+    shown?.version ?? null,
+  );
   if (state.kind === "loading") return null;
   if (state.kind === "error") {
     return <p className="p-4 text-sm text-destructive">Cannot read the answer: {state.message}</p>;
@@ -269,6 +619,7 @@ function AnswerTab({ threadId }: { threadId: string }) {
             storageRootPath={answer.storageRootPath}
             hiddenTopics={done.hidden}
             onDone={done.markDone}
+            history={history}
           />
         </div>
         <UndoBar pending={done.pending} error={done.error} undo={done.undo} />

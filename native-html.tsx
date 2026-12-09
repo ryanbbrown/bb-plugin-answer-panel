@@ -1,5 +1,5 @@
 /** Renders an HTML answer as normal BB page content, with BB's own link components. */
-import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import {
   UrlLink,
@@ -7,6 +7,28 @@ import {
   useBbNavigate,
   type ExperimentalLiveFileTarget,
 } from "@get-bb/plugin-sdk/app";
+import type { HistoryEntry } from "./server";
+
+export interface AnswerHistoryController {
+  mode: "latest" | "entry" | "all";
+  totalCount: number;
+  position: number;
+  canOlder: boolean;
+  canNewer: boolean;
+  hasNewAnswer: boolean;
+  entries: readonly HistoryEntry[];
+  activeEntry: HistoryEntry | null;
+  latestHistoryId: number | null;
+  hasMore: boolean;
+  loading: boolean;
+  loadingMore: boolean;
+  error: string | null;
+  onOlder: () => void;
+  onNewer: () => void;
+  onToggleAll: () => void;
+  onJumpLatest: () => void;
+  onLoadMore: () => void;
+}
 
 /** Styles plain semantic HTML in BB's theme. The answer's own CSS comes after it and wins. */
 // b,strong use 700: a copy puts the computed font-weight on the clipboard, and Slack pastes a weight under 700 as plain text.
@@ -14,7 +36,7 @@ const BASE_CSS = `
 color:var(--foreground);font-size:14px;line-height:1.55;overflow-wrap:anywhere;
 h1,h2,h3,h4{line-height:1.3;margin:1.2em 0 .5em;font-weight:600}
 h1{font-size:1.35em}h2{font-size:1.15em}h3{font-size:1em}
->:first-child{margin-top:0}
+.answer-pane-top>:first-child,.answer-pane-entry-body>:first-child{margin-top:0}
 p,ul,ol,table,pre{margin:.6em 0}
 ul,ol{padding-left:1.4em}ul{list-style:disc}ol{list-style:decimal}li{margin:.25em 0}
 hr{border:0;border-top:1px solid var(--border);margin:1.4em 0}
@@ -39,6 +61,30 @@ b,strong{font-weight:700}
 .answer-pane-topic-text{flex:1;min-width:0}
 .answer-pane-done{flex:none;display:inline-flex;align-items:center;gap:4px;border:1px solid var(--border);border-radius:6px;padding:1px 8px;font-size:12px;font-weight:500;color:var(--muted-foreground);background:transparent;cursor:pointer}
 .answer-pane-done:hover{color:var(--foreground);background:var(--muted)}
+.answer-pane-heading{display:flex;align-items:center;gap:8px;min-width:0}
+.answer-pane-heading-text{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.answer-pane-history-controls{flex:none;display:inline-flex;align-items:center;gap:4px;font-size:12px;font-weight:500;line-height:1.4;white-space:nowrap}
+.answer-pane-history-btn{flex:none;display:inline-flex;align-items:center;justify-content:center;border:1px solid var(--border);border-radius:6px;padding:1px 7px;font-size:12px;font-weight:500;line-height:1.4;color:var(--muted-foreground);background:transparent;cursor:pointer;white-space:nowrap}
+.answer-pane-history-btn:hover:not(:disabled){color:var(--foreground);background:var(--muted)}
+.answer-pane-history-btn:disabled{opacity:.4;cursor:default}
+.answer-pane-history-btn-active{color:var(--foreground);background:var(--muted);border-color:var(--muted-foreground)}
+.answer-pane-history-btn-new{color:var(--primary);border-color:var(--primary);background:color-mix(in srgb,var(--primary) 10%,transparent)}
+.answer-pane-history-btn-new:hover:not(:disabled){color:var(--primary);background:color-mix(in srgb,var(--primary) 18%,transparent)}
+.answer-pane-history-pos{flex:none;color:var(--muted-foreground);font-size:12px;font-weight:500;font-variant-numeric:tabular-nums;padding:0 2px;white-space:nowrap;user-select:none}
+.answer-pane-history-banner{display:flex;align-items:center;gap:6px;min-width:0;overflow:hidden;margin:0 0 10px;padding:5px 8px;border:1px solid var(--border);border-radius:6px;background:var(--muted);font-size:12px;line-height:1.4;color:var(--muted-foreground)}
+.answer-pane-history-time{flex:none;white-space:nowrap;font-weight:500;color:var(--foreground)}
+.answer-pane-history-sep{flex:none;white-space:nowrap}
+.answer-pane-history-prompt{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;flex:1;overflow-wrap:normal}
+.answer-pane-history-spacer{flex:1;min-width:0}
+.answer-pane-history-badge{flex:none;white-space:nowrap;border:1px solid var(--border);border-radius:4px;padding:0 5px;font-size:11px;font-weight:500;color:var(--foreground);background:var(--background)}
+.answer-pane-history-feed{max-height:60vh;overflow-y:auto;border:1px solid var(--border);border-radius:8px;margin:0 0 12px;background:var(--background)}
+.answer-pane-history-item{border-bottom:1px solid var(--border)}
+.answer-pane-history-item:last-child{border-bottom:0}
+.answer-pane-history-item-header{display:flex;align-items:center;gap:6px;min-width:0;overflow:hidden;padding:6px 10px;background:var(--muted);border-bottom:1px solid var(--border);font-size:12px;line-height:1.4;color:var(--muted-foreground)}
+.answer-pane-history-item-body{padding:10px 12px}
+.answer-pane-history-feed-footer{display:flex;justify-content:center;padding:8px;border-top:1px solid var(--border)}
+.answer-pane-history-status{padding:10px 12px;font-size:12px;color:var(--muted-foreground)}
+.answer-pane-history-error{margin:0 0 8px;font-size:12px;color:var(--destructive)}
 .answer-pane-hidden{display:none!important}
 `;
 
@@ -48,6 +94,10 @@ const CHECK_ICON =
 /** Trimmed text with runs of whitespace collapsed; the identity of a topic heading. Same rule as the server. */
 function headingKey(text: string): string {
   return text.replace(/\s+/g, " ").trim();
+}
+
+function isAnswerHeading(element: Element): boolean {
+  return element.tagName === "H2" && headingKey(element.textContent ?? "").toLowerCase() === "answer";
 }
 
 function isForYou(element: Element): boolean {
@@ -350,6 +400,260 @@ function AnswerLink({
   }
 }
 
+function formatRelativeTime(timestampMs: number, nowMs: number): string {
+  const diffSec = Math.max(0, Math.floor((nowMs - timestampMs) / 1000));
+  if (diffSec < 45) return "just now";
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  const diffDay = Math.floor(diffHr / 24);
+  if (diffDay < 7) return `${diffDay}d ago`;
+  const date = new Date(timestampMs);
+  const now = new Date(nowMs);
+  return date.toLocaleDateString(undefined, {
+    month: "short",
+    day: "numeric",
+    ...(date.getFullYear() === now.getFullYear() ? {} : { year: "numeric" }),
+  });
+}
+
+function AnswerFragment({
+  entryId,
+  html,
+  stylesCss,
+  baseUrl,
+  threadId,
+  hostId,
+  columnWidths,
+}: {
+  entryId: number;
+  html: string;
+  stylesCss: string;
+  baseUrl: string;
+  threadId: string;
+  hostId: string;
+  columnWidths: ColumnWidths;
+}) {
+  const root = useRef<HTMLDivElement>(null);
+  const [links, setLinks] = useState<Link[]>([]);
+  const scopeClass = `answer-pane-entry-${entryId}`;
+
+  useLayoutEffect(() => {
+    const container = root.current;
+    if (container === null) return;
+    const { body, css, links: found, slots } = prepare(html, baseUrl);
+    const combinedCss = [stylesCss, css].filter((part) => part.trim() !== "").join("\n");
+    const children: Node[] = [];
+    if (combinedCss !== "") {
+      const style = document.createElement("style");
+      style.textContent = `.${scopeClass}{${combinedCss}}`;
+      children.push(style);
+    }
+    children.push(...Array.from(body.childNodes));
+    container.replaceChildren(...children);
+    const stopFit = makeColumnsResizable(container, columnWidths);
+    setLinks(found.map((link, index) => ({ ...link, slot: slots[index]! })));
+    return stopFit;
+  }, [entryId, html, stylesCss, baseUrl, columnWidths, scopeClass]);
+
+  return (
+    <>
+      <div ref={root} className={`answer-pane-entry-body ${scopeClass}`} />
+      {links.map((link, index) =>
+        createPortal(<AnswerLink link={link} threadId={threadId} hostId={hostId} />, link.slot, String(index)),
+      )}
+    </>
+  );
+}
+
+function AnswerHistoryControls({ history }: { history: AnswerHistoryController }) {
+  if (history.totalCount <= 1) return null;
+  const showNewInHeader = history.hasNewAnswer && history.mode === "all";
+  return (
+    <>
+      {showNewInHeader && (
+        <button
+          type="button"
+          className="answer-pane-history-btn answer-pane-history-btn-new"
+          onClick={history.onJumpLatest}
+        >
+          New answer
+        </button>
+      )}
+      <button
+        type="button"
+        className="answer-pane-history-btn"
+        aria-label="Older answer"
+        title="Older answer"
+        disabled={!history.canOlder || history.loading}
+        onClick={history.onOlder}
+      >
+        ‹
+      </button>
+      <span className="answer-pane-history-pos">
+        {history.position} / {history.totalCount}
+      </span>
+      <button
+        type="button"
+        className="answer-pane-history-btn"
+        aria-label="Newer answer"
+        title="Newer answer"
+        disabled={!history.canNewer || history.loading}
+        onClick={history.onNewer}
+      >
+        ›
+      </button>
+      <button
+        type="button"
+        className={`answer-pane-history-btn${history.mode === "all" ? " answer-pane-history-btn-active" : ""}`}
+        aria-pressed={history.mode === "all"}
+        title={history.mode === "all" ? "Close all answers" : "Show all answers"}
+        onClick={history.onToggleAll}
+      >
+        All
+      </button>
+    </>
+  );
+}
+
+function AnswerHistoryBody({
+  history,
+  baseUrl,
+  threadId,
+  hostId,
+  columnWidths,
+}: {
+  history: AnswerHistoryController;
+  baseUrl: string;
+  threadId: string;
+  hostId: string;
+  columnWidths: ColumnWidths;
+}) {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    setNowMs(Date.now());
+    const timer = setInterval(() => setNowMs(Date.now()), 60_000);
+    return () => clearInterval(timer);
+  }, [history.mode, history.activeEntry?.id, history.entries.length]);
+
+  if (history.mode === "entry") {
+    const entry = history.activeEntry;
+    if (entry === null) {
+      return (
+        <>
+          {history.error !== null && <p className="answer-pane-history-error">{history.error}</p>}
+          {history.loading && <div className="answer-pane-history-status">Loading answer…</div>}
+        </>
+      );
+    }
+    return (
+      <>
+        {history.error !== null && <p className="answer-pane-history-error">{history.error}</p>}
+        <div className="answer-pane-history-banner">
+          <span className="answer-pane-history-time" title={new Date(entry.recordedAtMs).toLocaleString()}>
+            {formatRelativeTime(entry.recordedAtMs, nowMs)}
+          </span>
+          {entry.promptPreview !== null ? (
+            <>
+              <span className="answer-pane-history-sep" aria-hidden="true">
+                ·
+              </span>
+              <span className="answer-pane-history-prompt" title={entry.promptPreview}>
+                {entry.promptPreview}
+              </span>
+            </>
+          ) : (
+            <span className="answer-pane-history-spacer" />
+          )}
+          <button
+            type="button"
+            className={`answer-pane-history-btn${history.hasNewAnswer ? " answer-pane-history-btn-new" : ""}`}
+            onClick={history.onJumpLatest}
+          >
+            {history.hasNewAnswer ? "New answer" : "Back to latest"}
+          </button>
+        </div>
+        <AnswerFragment
+          key={entry.id}
+          entryId={entry.id}
+          html={entry.answerHtml}
+          stylesCss={entry.stylesCss}
+          baseUrl={baseUrl}
+          threadId={threadId}
+          hostId={hostId}
+          columnWidths={columnWidths}
+        />
+      </>
+    );
+  }
+
+  if (history.mode === "all") {
+    return (
+      <>
+        {history.error !== null && <p className="answer-pane-history-error">{history.error}</p>}
+        <div className="answer-pane-history-feed">
+          {history.entries.length === 0 && history.loading ? (
+            <div className="answer-pane-history-status">Loading history…</div>
+          ) : history.entries.length === 0 ? (
+            <div className="answer-pane-history-status">No past answers yet.</div>
+          ) : (
+            history.entries.map((entry, index) => {
+              const isLatest =
+                history.latestHistoryId !== null ? entry.id === history.latestHistoryId : index === 0;
+              return (
+                <div key={entry.id} className="answer-pane-history-item">
+                  <div className="answer-pane-history-item-header">
+                    <span className="answer-pane-history-time" title={new Date(entry.recordedAtMs).toLocaleString()}>
+                      {formatRelativeTime(entry.recordedAtMs, nowMs)}
+                    </span>
+                    {isLatest && <span className="answer-pane-history-badge">Latest</span>}
+                    {entry.promptPreview !== null && (
+                      <>
+                        <span className="answer-pane-history-sep" aria-hidden="true">
+                          ·
+                        </span>
+                        <span className="answer-pane-history-prompt" title={entry.promptPreview}>
+                          {entry.promptPreview}
+                        </span>
+                      </>
+                    )}
+                  </div>
+                  <div className="answer-pane-history-item-body">
+                    <AnswerFragment
+                      entryId={entry.id}
+                      html={entry.answerHtml}
+                      stylesCss={entry.stylesCss}
+                      baseUrl={baseUrl}
+                      threadId={threadId}
+                      hostId={hostId}
+                      columnWidths={columnWidths}
+                    />
+                  </div>
+                </div>
+              );
+            })
+          )}
+          {history.hasMore && (
+            <div className="answer-pane-history-feed-footer">
+              <button
+                type="button"
+                className="answer-pane-history-btn"
+                disabled={history.loadingMore}
+                onClick={history.onLoadMore}
+              >
+                {history.loadingMore ? "Loading…" : "Load older"}
+              </button>
+            </div>
+          )}
+        </div>
+      </>
+    );
+  }
+
+  return null;
+}
+
 export function NativeHtml({
   content,
   baseUrl,
@@ -358,6 +662,7 @@ export function NativeHtml({
   storageRootPath,
   hiddenTopics,
   onDone,
+  history,
 }: {
   content: string;
   baseUrl: string;
@@ -367,55 +672,165 @@ export function NativeHtml({
   /** Keys of "For you" topics to hide. */
   hiddenTopics: ReadonlySet<string>;
   onDone: (key: string) => void;
+  history: AnswerHistoryController;
 }) {
   const root = useRef<HTMLDivElement>(null);
   const [links, setLinks] = useState<Link[]>([]);
+  const [hasAnswerHeading, setHasAnswerHeading] = useState(false);
   const onDoneRef = useRef(onDone);
   onDoneRef.current = onDone;
   const columnWidths = useRef<ColumnWidths>(new Map());
+  const liveAnswerElsRef = useRef<Element[]>([]);
+
+  // Persistent portal containers keep history UI and scroll state mounted across live content updates.
+  const controlsSlotRef = useRef<HTMLSpanElement | null>(null);
+  if (controlsSlotRef.current === null) {
+    const slot = document.createElement("span");
+    slot.className = "answer-pane-history-controls";
+    controlsSlotRef.current = slot;
+  }
+  const overrideSlotRef = useRef<HTMLDivElement | null>(null);
+  if (overrideSlotRef.current === null) {
+    const slot = document.createElement("div");
+    slot.className = "answer-pane-history-slot";
+    overrideSlotRef.current = slot;
+  }
+
+  const isOverriding = hasAnswerHeading && history.totalCount > 1 && history.mode !== "latest";
+  const isOverridingRef = useRef(isOverriding);
+  isOverridingRef.current = isOverriding;
 
   useLayoutEffect(() => {
     const container = root.current;
     if (container === null) return;
     const { body, css, links: found, slots } = prepare(content, baseUrl);
     const style = document.createElement("style");
-    // Nesting keeps the base styles and the answer's CSS inside the pane.
-    style.textContent = `.answer-pane-html{${BASE_CSS}}\n.answer-pane-html{${css}}`;
-    container.replaceChildren(style, ...Array.from(body.childNodes));
-    addDoneButtons(container, (key) => onDoneRef.current(key));
-    const stopFit = makeColumnsResizable(container, columnWidths.current);
+    // Base styles apply to the whole pane; the answer's own CSS applies only to live sections.
+    style.textContent = `.answer-pane-html{${BASE_CSS}}\n.answer-pane-live{${css}}`;
+
+    const children = Array.from(body.children);
+    const answerIdx = children.findIndex(isAnswerHeading);
+    const stopFits: Array<() => void> = [];
+
+    if (answerIdx >= 0) {
+      const answerHeading = children[answerIdx]!;
+      const nextH2Index = children.findIndex((child, index) => index > answerIdx && child.tagName === "H2");
+      const hasNextH2 = nextH2Index >= 0;
+      const beforeNextH2 = hasNextH2 && nextH2Index - 1 > answerIdx ? children[nextH2Index - 1]! : null;
+      const restStartElement =
+        hasNextH2 && beforeNextH2?.tagName === "HR" ? beforeNextH2 : hasNextH2 ? children[nextH2Index]! : null;
+
+      const topLive = document.createElement("div");
+      topLive.className = "answer-pane-live answer-pane-top";
+      const restLive = document.createElement("div");
+      restLive.className = "answer-pane-live";
+      const liveAnswerEls: Element[] = [];
+
+      const text = document.createElement("span");
+      text.className = "answer-pane-heading-text";
+      text.append(...Array.from(answerHeading.childNodes));
+      answerHeading.classList.add("answer-pane-heading");
+      answerHeading.append(text, controlsSlotRef.current!);
+
+      let region: "before" | "answer" | "rest" = "before";
+      for (const node of Array.from(body.childNodes)) {
+        if (node === answerHeading) {
+          topLive.append(node);
+          region = "answer";
+          continue;
+        }
+        if (restStartElement !== null && node === restStartElement) {
+          region = "rest";
+        }
+        if (region === "before") {
+          topLive.append(node);
+        } else if (region === "answer") {
+          if (node instanceof Element) {
+            node.classList.toggle("answer-pane-hidden", isOverridingRef.current);
+            topLive.append(node);
+            liveAnswerEls.push(node);
+          } else if (node.nodeType === Node.TEXT_NODE && (node.textContent ?? "").trim() !== "") {
+            const wrapper = document.createElement("span");
+            wrapper.append(node);
+            wrapper.classList.toggle("answer-pane-hidden", isOverridingRef.current);
+            topLive.append(wrapper);
+            liveAnswerEls.push(wrapper);
+          } else {
+            topLive.append(node);
+          }
+        } else {
+          restLive.append(node);
+        }
+      }
+
+      liveAnswerElsRef.current = liveAnswerEls;
+      overrideSlotRef.current!.classList.toggle("answer-pane-hidden", !isOverridingRef.current);
+
+      const parts: Node[] = [style, topLive, overrideSlotRef.current!];
+      if (restLive.childNodes.length > 0) parts.push(restLive);
+      container.replaceChildren(...parts);
+
+      addDoneButtons(topLive, (key) => onDoneRef.current(key));
+      addDoneButtons(restLive, (key) => onDoneRef.current(key));
+      stopFits.push(makeColumnsResizable(topLive, columnWidths.current));
+      if (restLive.childNodes.length > 0) {
+        stopFits.push(makeColumnsResizable(restLive, columnWidths.current));
+      }
+      setHasAnswerHeading(true);
+    } else {
+      const live = document.createElement("div");
+      live.className = "answer-pane-live answer-pane-top";
+      live.append(...Array.from(body.childNodes));
+      liveAnswerElsRef.current = [];
+      container.replaceChildren(style, live);
+      addDoneButtons(live, (key) => onDoneRef.current(key));
+      stopFits.push(makeColumnsResizable(live, columnWidths.current));
+      setHasAnswerHeading(false);
+    }
+
     setLinks(found.map((link, index) => ({ ...link, slot: slots[index]! })));
-    return stopFit;
+    return () => {
+      for (const stop of stopFits) stop();
+    };
   }, [content, baseUrl]);
+
+  useLayoutEffect(() => {
+    for (const element of liveAnswerElsRef.current) {
+      element.classList.toggle("answer-pane-hidden", isOverriding);
+    }
+    overrideSlotRef.current?.classList.toggle("answer-pane-hidden", !isOverriding);
+  }, [isOverriding, content, baseUrl]);
 
   // Each topic spans from its <h3> to the next <h3> or the end of "For you".
   // Hides a trailing divider <hr> on the last visible topic, or the whole section when all topics are hidden.
   useLayoutEffect(() => {
     const container = root.current;
     if (container === null) return;
-    const section = forYouSection(container);
-    if (section === null) return;
-    const headings = forYouHeadings(container);
-    const hidden = headings.map((heading) => hiddenTopics.has(heading.dataset.topic ?? ""));
-    const lastVisible = hidden.lastIndexOf(false);
-    for (let i = 0; i < headings.length; i++) {
-      const hide = hidden[i]!;
-      const stop = headings[i + 1] ?? section.end;
-      let lastElement: Element | null = null;
-      for (let element: Element | null = headings[i]!; element !== null && element !== stop; element = element.nextElementSibling) {
-        element.classList.toggle("answer-pane-hidden", hide);
-        lastElement = element;
+    for (const live of Array.from(container.querySelectorAll<HTMLElement>(":scope > .answer-pane-live"))) {
+      const section = forYouSection(live);
+      if (section === null) continue;
+      const headings = forYouHeadings(live);
+      const hidden = headings.map((heading) => hiddenTopics.has(heading.dataset.topic ?? ""));
+      const lastVisible = hidden.lastIndexOf(false);
+      for (let i = 0; i < headings.length; i++) {
+        const hide = hidden[i]!;
+        const stop = headings[i + 1] ?? section.end;
+        let lastElement: Element | null = null;
+        for (let element: Element | null = headings[i]!; element !== null && element !== stop; element = element.nextElementSibling) {
+          element.classList.toggle("answer-pane-hidden", hide);
+          lastElement = element;
+        }
+        if (!hide && i === lastVisible && i < headings.length - 1 && lastElement?.tagName === "HR") {
+          lastElement.classList.add("answer-pane-hidden");
+        }
       }
-      if (!hide && i === lastVisible && i < headings.length - 1 && lastElement?.tagName === "HR") {
-        lastElement.classList.add("answer-pane-hidden");
+      const allHidden = headings.length > 0 && lastVisible < 0;
+      const introStop = headings[0] ?? section.end;
+      for (let element: Element | null = section.heading; element !== null && element !== introStop; element = element.nextElementSibling) {
+        element.classList.toggle("answer-pane-hidden", allHidden);
       }
+      section.rule?.classList.toggle("answer-pane-hidden", allHidden);
     }
-    const allHidden = headings.length > 0 && lastVisible < 0;
-    const introStop = headings[0] ?? section.end;
-    for (let element: Element | null = section.heading; element !== null && element !== introStop; element = element.nextElementSibling) {
-      element.classList.toggle("answer-pane-hidden", allHidden);
-    }
-    section.rule?.classList.toggle("answer-pane-hidden", allHidden);
   }, [content, baseUrl, hiddenTopics]);
 
   // In-page links (#id) scroll inside the pane and leave BB's URL alone.
@@ -427,7 +842,11 @@ export function NativeHtml({
       if (anchor === null || !container.contains(anchor)) return;
       event.preventDefault();
       const id = decodeURIComponent(anchor.getAttribute("href")!.slice(1));
-      container.querySelector(`[id="${CSS.escape(id)}"]`)?.scrollIntoView({ block: "start" });
+      const selector = `[id="${CSS.escape(id)}"]`;
+      const fragmentScope = anchor.closest(".answer-pane-entry-body");
+      (fragmentScope?.querySelector(selector) ?? container.querySelector(selector))?.scrollIntoView({
+        block: "start",
+      });
     };
     container.addEventListener("click", onClick);
     return () => container.removeEventListener("click", onClick);
@@ -436,6 +855,19 @@ export function NativeHtml({
   return (
     <>
       <div ref={root} className="answer-pane-html" />
+      {hasAnswerHeading &&
+        createPortal(<AnswerHistoryControls history={history} />, controlsSlotRef.current)}
+      {isOverriding &&
+        createPortal(
+          <AnswerHistoryBody
+            history={history}
+            baseUrl={baseUrl}
+            threadId={threadId}
+            hostId={hostId}
+            columnWidths={columnWidths.current}
+          />,
+          overrideSlotRef.current,
+        )}
       {links.map((link, index) =>
         createPortal(<AnswerLink link={link} threadId={threadId} hostId={hostId} />, link.slot, String(index)),
       )}
