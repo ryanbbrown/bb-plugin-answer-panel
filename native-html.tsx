@@ -63,8 +63,8 @@ b,strong{font-weight:700}
 .answer-pane-done:hover{color:var(--foreground);background:var(--muted)}
 .answer-pane-heading{display:flex;align-items:center;gap:8px;min-width:0}
 .answer-pane-heading-text{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.answer-pane-history-controls{flex:none;display:inline-flex;align-items:center;gap:4px;font-size:12px;font-weight:500;line-height:1.4;white-space:nowrap}
-.answer-pane-history-btn{flex:none;display:inline-flex;align-items:center;justify-content:center;border:1px solid var(--border);border-radius:6px;padding:1px 7px;font-size:12px;font-weight:500;line-height:1.4;color:var(--muted-foreground);background:transparent;cursor:pointer;white-space:nowrap}
+.answer-pane-history-controls{flex:none;display:inline-flex;align-items:center;gap:4px;font-family:var(--font-sans,system-ui,-apple-system,sans-serif);font-size:12px;font-weight:500;font-style:normal;line-height:1.4;letter-spacing:normal;text-transform:none;text-decoration:none;color:var(--muted-foreground);white-space:nowrap}
+.answer-pane-history-btn{flex:none;display:inline-flex;align-items:center;justify-content:center;border:1px solid var(--border);border-radius:6px;padding:1px 7px;font-family:inherit;font-size:12px;font-weight:500;font-style:normal;line-height:1.4;letter-spacing:normal;text-transform:none;text-decoration:none;color:var(--muted-foreground);background:transparent;cursor:pointer;white-space:nowrap}
 .answer-pane-history-btn:hover:not(:disabled){color:var(--foreground);background:var(--muted)}
 .answer-pane-history-btn:disabled{opacity:.4;cursor:default}
 .answer-pane-history-btn-active{color:var(--foreground);background:var(--muted);border-color:var(--muted-foreground)}
@@ -639,7 +639,7 @@ function AnswerHistoryBody({
               <button
                 type="button"
                 className="answer-pane-history-btn"
-                disabled={history.loadingMore}
+                disabled={history.loadingMore || history.loading}
                 onClick={history.onLoadMore}
               >
                 {history.loadingMore ? "Loading…" : "Load older"}
@@ -651,7 +651,18 @@ function AnswerHistoryBody({
     );
   }
 
-  return null;
+  return history.error !== null ? <p className="answer-pane-history-error">{history.error}</p> : null;
+}
+
+function syncHeadingAttributes(target: Element, source: Element): void {
+  for (const attr of Array.from(target.attributes)) {
+    if (attr.name !== "class") target.removeAttribute(attr.name);
+  }
+  for (const attr of Array.from(source.attributes)) {
+    if (attr.name !== "class") target.setAttribute(attr.name, attr.value);
+  }
+  target.className = source.className;
+  target.classList.add("answer-pane-heading");
 }
 
 export function NativeHtml({
@@ -675,6 +686,10 @@ export function NativeHtml({
   history: AnswerHistoryController;
 }) {
   const root = useRef<HTMLDivElement>(null);
+  const styleRef = useRef<HTMLStyleElement>(null);
+  const topLiveRef = useRef<HTMLDivElement>(null);
+  const restLiveRef = useRef<HTMLDivElement>(null);
+  const answerHeadingRef = useRef<Element | null>(null);
   const [links, setLinks] = useState<Link[]>([]);
   const [hasAnswerHeading, setHasAnswerHeading] = useState(false);
   const onDoneRef = useRef(onDone);
@@ -682,60 +697,46 @@ export function NativeHtml({
   const columnWidths = useRef<ColumnWidths>(new Map());
   const liveAnswerElsRef = useRef<Element[]>([]);
 
-  // Persistent portal containers keep history UI and scroll state mounted across live content updates.
+  // Persistent portal slot keeps header controls mounted and focused across live updates.
   const controlsSlotRef = useRef<HTMLSpanElement | null>(null);
   if (controlsSlotRef.current === null) {
     const slot = document.createElement("span");
     slot.className = "answer-pane-history-controls";
     controlsSlotRef.current = slot;
   }
-  const overrideSlotRef = useRef<HTMLDivElement | null>(null);
-  if (overrideSlotRef.current === null) {
-    const slot = document.createElement("div");
-    slot.className = "answer-pane-history-slot";
-    overrideSlotRef.current = slot;
-  }
 
   const isOverriding = hasAnswerHeading && history.totalCount > 1 && history.mode !== "latest";
+  const showHistorySlot = isOverriding || (hasAnswerHeading && history.error !== null);
   const isOverridingRef = useRef(isOverriding);
   isOverridingRef.current = isOverriding;
 
   useLayoutEffect(() => {
-    const container = root.current;
-    if (container === null) return;
+    const topLive = topLiveRef.current;
+    const restLive = restLiveRef.current;
+    const styleEl = styleRef.current;
+    if (topLive === null || restLive === null || styleEl === null) return;
     const { body, css, links: found, slots } = prepare(content, baseUrl);
-    const style = document.createElement("style");
     // Base styles apply to the whole pane; the answer's own CSS applies only to live sections.
-    style.textContent = `.answer-pane-html{${BASE_CSS}}\n.answer-pane-live{${css}}`;
+    styleEl.textContent = `.answer-pane-html{${BASE_CSS}}\n.answer-pane-live{${css}}`;
 
     const children = Array.from(body.children);
     const answerIdx = children.findIndex(isAnswerHeading);
     const stopFits: Array<() => void> = [];
 
     if (answerIdx >= 0) {
-      const answerHeading = children[answerIdx]!;
+      const parsedHeading = children[answerIdx]!;
       const nextH2Index = children.findIndex((child, index) => index > answerIdx && child.tagName === "H2");
       const hasNextH2 = nextH2Index >= 0;
       const beforeNextH2 = hasNextH2 && nextH2Index - 1 > answerIdx ? children[nextH2Index - 1]! : null;
       const restStartElement =
         hasNextH2 && beforeNextH2?.tagName === "HR" ? beforeNextH2 : hasNextH2 ? children[nextH2Index]! : null;
 
-      const topLive = document.createElement("div");
-      topLive.className = "answer-pane-live answer-pane-top";
-      const restLive = document.createElement("div");
-      restLive.className = "answer-pane-live";
-      const liveAnswerEls: Element[] = [];
-
-      const text = document.createElement("span");
-      text.className = "answer-pane-heading-text";
-      text.append(...Array.from(answerHeading.childNodes));
-      answerHeading.classList.add("answer-pane-heading");
-      answerHeading.append(text, controlsSlotRef.current!);
-
+      const beforeNodes: Node[] = [];
+      const answerNodes: Node[] = [];
+      const restNodes: Node[] = [];
       let region: "before" | "answer" | "rest" = "before";
       for (const node of Array.from(body.childNodes)) {
-        if (node === answerHeading) {
-          topLive.append(node);
+        if (node === parsedHeading) {
           region = "answer";
           continue;
         }
@@ -743,32 +744,49 @@ export function NativeHtml({
           region = "rest";
         }
         if (region === "before") {
-          topLive.append(node);
+          beforeNodes.push(node);
         } else if (region === "answer") {
-          if (node instanceof Element) {
-            node.classList.toggle("answer-pane-hidden", isOverridingRef.current);
-            topLive.append(node);
-            liveAnswerEls.push(node);
-          } else if (node.nodeType === Node.TEXT_NODE && (node.textContent ?? "").trim() !== "") {
+          if (node.nodeType === Node.TEXT_NODE && (node.textContent ?? "").trim() !== "") {
             const wrapper = document.createElement("span");
             wrapper.append(node);
-            wrapper.classList.toggle("answer-pane-hidden", isOverridingRef.current);
-            topLive.append(wrapper);
-            liveAnswerEls.push(wrapper);
+            answerNodes.push(wrapper);
           } else {
-            topLive.append(node);
+            answerNodes.push(node);
           }
         } else {
-          restLive.append(node);
+          restNodes.push(node);
         }
       }
 
-      liveAnswerElsRef.current = liveAnswerEls;
-      overrideSlotRef.current!.classList.toggle("answer-pane-hidden", !isOverridingRef.current);
+      // Reuse the mounted <h2>Answer</h2> in place so controls stay attached and keep focus.
+      let activeHeading = answerHeadingRef.current;
+      if (activeHeading !== null && activeHeading.parentElement === topLive) {
+        while (activeHeading.previousSibling !== null) activeHeading.previousSibling.remove();
+        while (activeHeading.nextSibling !== null) activeHeading.nextSibling.remove();
+        syncHeadingAttributes(activeHeading, parsedHeading);
+        const textSpan = activeHeading.querySelector<HTMLElement>(":scope > .answer-pane-heading-text");
+        if (textSpan !== null) {
+          textSpan.replaceChildren(...Array.from(parsedHeading.childNodes));
+        } else {
+          const nextText = document.createElement("span");
+          nextText.className = "answer-pane-heading-text";
+          nextText.append(...Array.from(parsedHeading.childNodes));
+          activeHeading.replaceChildren(nextText, controlsSlotRef.current!);
+        }
+        activeHeading.before(...beforeNodes);
+        activeHeading.after(...answerNodes);
+      } else {
+        const text = document.createElement("span");
+        text.className = "answer-pane-heading-text";
+        text.append(...Array.from(parsedHeading.childNodes));
+        parsedHeading.classList.add("answer-pane-heading");
+        parsedHeading.append(text, controlsSlotRef.current!);
+        topLive.replaceChildren(...beforeNodes, parsedHeading, ...answerNodes);
+        activeHeading = parsedHeading;
+        answerHeadingRef.current = activeHeading;
+      }
 
-      const parts: Node[] = [style, topLive, overrideSlotRef.current!];
-      if (restLive.childNodes.length > 0) parts.push(restLive);
-      container.replaceChildren(...parts);
+      restLive.replaceChildren(...restNodes);
 
       addDoneButtons(topLive, (key) => onDoneRef.current(key));
       addDoneButtons(restLive, (key) => onDoneRef.current(key));
@@ -776,15 +794,22 @@ export function NativeHtml({
       if (restLive.childNodes.length > 0) {
         stopFits.push(makeColumnsResizable(restLive, columnWidths.current));
       }
+
+      // Collect live Answer elements after makeColumnsResizable so table wrappers are tracked and hidden too.
+      const liveAnswerEls: Element[] = [];
+      for (let el = activeHeading.nextElementSibling; el !== null; el = el.nextElementSibling) {
+        el.classList.toggle("answer-pane-hidden", isOverridingRef.current);
+        liveAnswerEls.push(el);
+      }
+      liveAnswerElsRef.current = liveAnswerEls;
       setHasAnswerHeading(true);
     } else {
-      const live = document.createElement("div");
-      live.className = "answer-pane-live answer-pane-top";
-      live.append(...Array.from(body.childNodes));
+      answerHeadingRef.current = null;
       liveAnswerElsRef.current = [];
-      container.replaceChildren(style, live);
-      addDoneButtons(live, (key) => onDoneRef.current(key));
-      stopFits.push(makeColumnsResizable(live, columnWidths.current));
+      topLive.replaceChildren(...Array.from(body.childNodes));
+      restLive.replaceChildren();
+      addDoneButtons(topLive, (key) => onDoneRef.current(key));
+      stopFits.push(makeColumnsResizable(topLive, columnWidths.current));
       setHasAnswerHeading(false);
     }
 
@@ -798,7 +823,6 @@ export function NativeHtml({
     for (const element of liveAnswerElsRef.current) {
       element.classList.toggle("answer-pane-hidden", isOverriding);
     }
-    overrideSlotRef.current?.classList.toggle("answer-pane-hidden", !isOverriding);
   }, [isOverriding, content, baseUrl]);
 
   // Each topic spans from its <h3> to the next <h3> or the end of "For you".
@@ -854,20 +878,24 @@ export function NativeHtml({
 
   return (
     <>
-      <div ref={root} className="answer-pane-html" />
+      <div ref={root} className="answer-pane-html">
+        <style ref={styleRef} />
+        <div ref={topLiveRef} className="answer-pane-live answer-pane-top" />
+        <div className={`answer-pane-history-slot${showHistorySlot ? "" : " answer-pane-hidden"}`}>
+          {showHistorySlot && (
+            <AnswerHistoryBody
+              history={history}
+              baseUrl={baseUrl}
+              threadId={threadId}
+              hostId={hostId}
+              columnWidths={columnWidths.current}
+            />
+          )}
+        </div>
+        <div ref={restLiveRef} className="answer-pane-live" />
+      </div>
       {hasAnswerHeading &&
         createPortal(<AnswerHistoryControls history={history} />, controlsSlotRef.current)}
-      {isOverriding &&
-        createPortal(
-          <AnswerHistoryBody
-            history={history}
-            baseUrl={baseUrl}
-            threadId={threadId}
-            hostId={hostId}
-            columnWidths={columnWidths.current}
-          />,
-          overrideSlotRef.current,
-        )}
       {links.map((link, index) =>
         createPortal(<AnswerLink link={link} threadId={threadId} hostId={hostId} />, link.slot, String(index)),
       )}

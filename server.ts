@@ -32,6 +32,8 @@ const answerSchema = z.discriminatedUnion("kind", [
       done: z.array(z.string()),
       historyCount: z.number().int().nonnegative(),
       latestHistoryId: z.number().int().positive().nullable(),
+      // Changes only when answer_history rows change (not on For you, Running, or Done edits).
+      historyVersion: z.string(),
     })
     .strict(),
 ]);
@@ -97,6 +99,7 @@ function htmlText(html: string): string {
     .replace(/&(#x[0-9a-f]+|#[0-9]+|[a-z]+);/gi, (match, entity: string) => {
       if (entity[0] === "#") {
         const code = entity[1] === "x" || entity[1] === "X" ? parseInt(entity.slice(2), 16) : parseInt(entity.slice(1), 10);
+        if (!Number.isInteger(code) || code < 0 || code > 0x10ffff) return match;
         return String.fromCodePoint(code);
       }
       return ENTITIES[entity.toLowerCase()] ?? match;
@@ -130,12 +133,14 @@ function findMarkers(masked: string, contentLength: number): Marker[] {
   return markers;
 }
 
-/** Concatenates all non-commented <style> blocks in an HTML answer. */
+/** Concatenates all rendered <style> blocks in an HTML answer (skipping comments and non-rendered containers). */
 export function extractStylesCss(content: string): string {
   const parts: string[] = [];
-  for (const match of content.matchAll(/<!--[\s\S]*?-->|<style\b[^>]*>([\s\S]*?)<\/style\s*>/gi)) {
-    if (match[1] === undefined) continue;
-    const css = match[1].trim();
+  for (const match of content.matchAll(
+    /<!--[\s\S]*?-->|<(script|template|noscript)\b[\s\S]*?<\/\1\s*>|<style\b[^>]*>([\s\S]*?)<\/style\s*>/gi,
+  )) {
+    if (match[2] === undefined) continue;
+    const css = match[2].trim();
     if (css !== "") parts.push(css);
   }
   return parts.join("\n");
@@ -280,6 +285,8 @@ const ACTIVE_PUBLISH_THROTTLE_MS = 2_500;
 const MAX_CACHED_THREADS = 200;
 const MAX_HISTORY_PER_THREAD = 100;
 const DEFAULT_HISTORY_LIMIT = 20;
+const PROMPT_PREVIEW_PAGE_SIZE = 20;
+const PROMPT_PREVIEW_MAX_PAGES = 5;
 
 export const HISTORY_MIGRATIONS = [
   `CREATE TABLE IF NOT EXISTS answer_history (
@@ -303,7 +310,10 @@ interface HistoryTopRow {
 
 interface HistorySummaryRow {
   count: number;
-  latest_id: number | null;
+  prompt_count: number;
+  latest_id: number;
+  latest_hash: string;
+  latest_recorded_at_ms: number;
 }
 
 interface HistoryEntryRow {
@@ -440,8 +450,17 @@ export default async function plugin(bb: BbPluginApi) {
   const stmtTopTwo = db.prepare<[string], HistoryTopRow>(
     `SELECT id, answer_hash, finalized FROM answer_history WHERE thread_id = ? ORDER BY id DESC LIMIT 2`,
   );
-  const stmtSummary = db.prepare<[string], HistorySummaryRow>(
-    `SELECT COUNT(*) AS count, MAX(id) AS latest_id FROM answer_history WHERE thread_id = ?`,
+  const stmtSummary = db.prepare<[string, string, string], HistorySummaryRow>(
+    `SELECT
+       (SELECT COUNT(*) FROM answer_history WHERE thread_id = ?) AS count,
+       (SELECT COUNT(*) FROM answer_history WHERE thread_id = ? AND prompt_preview IS NOT NULL) AS prompt_count,
+       id AS latest_id,
+       answer_hash AS latest_hash,
+       recorded_at_ms AS latest_recorded_at_ms
+     FROM answer_history
+     WHERE thread_id = ?
+     ORDER BY id DESC
+     LIMIT 1`,
   );
   const stmtInsert = db.prepare<[string, string, string, string, string | null, number, number]>(
     `INSERT INTO answer_history (
@@ -450,6 +469,9 @@ export default async function plugin(bb: BbPluginApi) {
   );
   const stmtUpdateOpen = db.prepare<[string, string, string, number, number]>(
     `UPDATE answer_history SET answer_hash = ?, answer_html = ?, styles_css = ?, recorded_at_ms = ? WHERE id = ?`,
+  );
+  const stmtUpdatePromptPreview = db.prepare<[string, number, string]>(
+    `UPDATE answer_history SET prompt_preview = ? WHERE id = ? AND thread_id = ? AND prompt_preview IS NULL`,
   );
   const stmtDeleteById = db.prepare<[number]>(`DELETE FROM answer_history WHERE id = ?`);
   const stmtFinalizeThread = db.prepare<[string]>(
@@ -481,19 +503,22 @@ export default async function plugin(bb: BbPluginApi) {
       answerHash: string,
       answerHtml: string,
       stylesCss: string,
-      promptPreview: string | null,
       recordedAtMs: number,
-    ) => {
-      stmtInsert.run(threadId, answerHash, answerHtml, stylesCss, promptPreview, recordedAtMs, 0);
+    ): number => {
+      const info = stmtInsert.run(threadId, answerHash, answerHtml, stylesCss, null, recordedAtMs, 0);
       stmtPruneThread.run(threadId, threadId, MAX_HISTORY_PER_THREAD);
+      return Number(info.lastInsertRowid);
     },
   );
 
   const locationCache = new Map<string, CachedLocation>();
   const readCache = new Map<string, CachedRead>();
   const inFlightReads = new Map<string, Promise<FileSnapshot>>();
+  const readGeneration = new Map<string, number>();
+  const turnEpoch = new Map<string, number>();
   const lastActivePublish = new Map<string, number>();
   const historyLocks = new Map<string, Promise<void>>();
+  let nextReadGeneration = 1;
 
   function withHistoryLock<T>(threadId: string, fn: () => Promise<T> | T): Promise<T> {
     const previous = historyLocks.get(threadId) ?? Promise.resolve();
@@ -511,20 +536,29 @@ export default async function plugin(bb: BbPluginApi) {
 
   async function latestUserPromptPreview(threadId: string): Promise<string | null> {
     try {
-      const events = await bb.sdk.threads.events.list({
-        threadId,
-        types: ["client/turn/requested"],
-        order: "desc",
-        limit: "20",
-      });
-      for (const event of events) {
-        if (event.type !== "client/turn/requested") continue;
-        if (event.data.initiator !== "user") continue;
-        for (const block of event.data.input) {
-          if (block.type !== "text" || block.visibility === "agent-only") continue;
-          const preview = formatPromptPreview(block.text);
-          if (preview !== null) return preview;
+      let beforeSeq: string | undefined;
+      for (let page = 0; page < PROMPT_PREVIEW_MAX_PAGES; page++) {
+        const events = await bb.sdk.threads.events.list({
+          threadId,
+          types: ["client/turn/requested"],
+          order: "desc",
+          limit: String(PROMPT_PREVIEW_PAGE_SIZE),
+          ...(beforeSeq !== undefined ? { beforeSeq } : {}),
+        });
+        if (events.length === 0) return null;
+        for (const event of events) {
+          if (event.type !== "client/turn/requested") continue;
+          if (event.data.initiator !== "user") continue;
+          for (const block of event.data.input) {
+            if (block.type !== "text" || block.visibility === "agent-only") continue;
+            const preview = formatPromptPreview(block.text);
+            if (preview !== null) return preview;
+          }
         }
+        if (events.length < PROMPT_PREVIEW_PAGE_SIZE) return null;
+        const minSeq = events.reduce((min, event) => (event.seq < min ? event.seq : min), events[0]!.seq);
+        if (minSeq <= 1) return null;
+        beforeSeq = String(minSeq);
       }
       return null;
     } catch {
@@ -532,33 +566,52 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
-  function recordAnswerHistory(threadId: string, content: string, modifiedAtMs: number | null): Promise<void> {
+  async function backfillPromptPreview(threadId: string, rowId: number): Promise<void> {
+    const preview = await latestUserPromptPreview(threadId);
+    if (preview === null) return;
+    try {
+      const updated = await withHistoryLock(threadId, () => {
+        const info = stmtUpdatePromptPreview.run(preview, rowId, threadId);
+        return info.changes > 0;
+      });
+      if (updated) publishChanged(threadId);
+    } catch {
+      // Ignore closed database handles during plugin reload.
+    }
+  }
+
+  async function recordAnswerHistory(threadId: string, content: string, modifiedAtMs: number | null): Promise<void> {
     const extracted = extractAnswerSection(content);
-    if (extracted === null) return Promise.resolve();
+    if (extracted === null) return;
     const recordedAtMs = modifiedAtMs !== null && modifiedAtMs > 0 ? modifiedAtMs : Date.now();
-    return withHistoryLock(threadId, async () => {
-      const top = stmtTopTwo.all(threadId);
-      const latest = top[0];
-      const previous = top[1];
-      if (latest !== undefined && latest.answer_hash === extracted.answerHash) return;
-      if (latest !== undefined && latest.finalized === 0) {
-        if (previous !== undefined && previous.answer_hash === extracted.answerHash) {
-          stmtDeleteById.run(latest.id);
-          return;
+    try {
+      const insertedId = await withHistoryLock(threadId, () => {
+        const top = stmtTopTwo.all(threadId);
+        const latest = top[0];
+        const previous = top[1];
+        if (latest !== undefined && latest.answer_hash === extracted.answerHash) return null;
+        if (latest !== undefined && latest.finalized === 0) {
+          if (previous !== undefined && previous.answer_hash === extracted.answerHash) {
+            stmtDeleteById.run(latest.id);
+            return null;
+          }
+          stmtUpdateOpen.run(extracted.answerHash, extracted.answerHtml, extracted.stylesCss, recordedAtMs, latest.id);
+          return null;
         }
-        stmtUpdateOpen.run(extracted.answerHash, extracted.answerHtml, extracted.stylesCss, recordedAtMs, latest.id);
-        return;
+        return insertAndPrune(
+          threadId,
+          extracted.answerHash,
+          extracted.answerHtml,
+          extracted.stylesCss,
+          recordedAtMs,
+        );
+      });
+      if (insertedId !== null) {
+        void backfillPromptPreview(threadId, insertedId);
       }
-      const promptPreview = await latestUserPromptPreview(threadId);
-      insertAndPrune(
-        threadId,
-        extracted.answerHash,
-        extracted.answerHtml,
-        extracted.stylesCss,
-        promptPreview,
-        recordedAtMs,
-      );
-    });
+    } catch {
+      // History capture must never break rendering the live Answer pane.
+    }
   }
 
   function finalizeHistory(threadId: string): Promise<void> {
@@ -573,12 +626,24 @@ export default async function plugin(bb: BbPluginApi) {
     });
   }
 
-  function getHistorySummary(threadId: string): { historyCount: number; latestHistoryId: number | null } {
-    const row = stmtSummary.get(threadId);
-    return {
-      historyCount: row?.count ?? 0,
-      latestHistoryId: row?.latest_id ?? null,
-    };
+  function getHistorySummary(threadId: string): {
+    historyCount: number;
+    latestHistoryId: number | null;
+    historyVersion: string;
+  } {
+    try {
+      const row = stmtSummary.get(threadId, threadId, threadId);
+      if (row === undefined) {
+        return { historyCount: 0, latestHistoryId: null, historyVersion: "0:0" };
+      }
+      return {
+        historyCount: row.count,
+        latestHistoryId: row.latest_id,
+        historyVersion: `${row.count}:${row.latest_id}:${row.latest_hash.slice(0, 16)}:${row.latest_recorded_at_ms}:${row.prompt_count}`,
+      };
+    } catch {
+      return { historyCount: 0, latestHistoryId: null, historyVersion: "0:0" };
+    }
   }
 
   function listHistory(
@@ -631,13 +696,18 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   function invalidateRead(threadId: string): void {
+    setBounded(readGeneration, threadId, nextReadGeneration++);
     readCache.delete(threadId);
+    inFlightReads.delete(threadId);
   }
 
   function evictThread(threadId: string): void {
+    setBounded(readGeneration, threadId, nextReadGeneration++);
     locationCache.delete(threadId);
     readCache.delete(threadId);
+    inFlightReads.delete(threadId);
     lastActivePublish.delete(threadId);
+    turnEpoch.delete(threadId);
   }
 
   async function getLocation(threadId: string): Promise<LocationCacheEntry | null> {
@@ -730,7 +800,11 @@ export default async function plugin(bb: BbPluginApi) {
     return { markdown, html, done };
   }
 
-  async function loadSnapshotLocal(threadId: string, location: LocationCacheEntry): Promise<FileSnapshot> {
+  async function loadSnapshotLocal(
+    threadId: string,
+    location: LocationCacheEntry,
+    generation: number,
+  ): Promise<FileSnapshot> {
     const stamp = await statLocalStamp(location.storageRootPath);
     const cached = readCache.get(threadId);
     if (cached?.localStamp !== undefined && sameLocalStamp(cached.localStamp, stamp)) {
@@ -741,7 +815,9 @@ export default async function plugin(bb: BbPluginApi) {
     if (stamp.html !== null) candidates.push(["html", stamp.html]);
     if (candidates.length === 0) {
       const snapshot: FileSnapshot = { kind: "none" };
-      setBounded(readCache, threadId, { snapshot, expiresAt: Infinity, localStamp: stamp });
+      if ((readGeneration.get(threadId) ?? 0) === generation) {
+        setBounded(readCache, threadId, { snapshot, expiresAt: Infinity, localStamp: stamp });
+      }
       return snapshot;
     }
     const [kind, fileStat] = candidates.reduce((a, b) => (b[1].mtimeMs > a[1].mtimeMs ? b : a));
@@ -768,11 +844,17 @@ export default async function plugin(bb: BbPluginApi) {
       hostId,
       done: doneListFromContent(doneFile?.isUtf8 ? doneFile.content : null),
     };
-    setBounded(readCache, threadId, { snapshot, expiresAt: Infinity, localStamp: stamp });
+    if ((readGeneration.get(threadId) ?? 0) === generation) {
+      setBounded(readCache, threadId, { snapshot, expiresAt: Infinity, localStamp: stamp });
+    }
     return snapshot;
   }
 
-  async function loadSnapshotRemote(threadId: string, location: LocationCacheEntry): Promise<FileSnapshot> {
+  async function loadSnapshotRemote(
+    threadId: string,
+    location: LocationCacheEntry,
+    generation: number,
+  ): Promise<FileSnapshot> {
     const cached = readCache.get(threadId);
     if (cached !== undefined && cached.localStamp === undefined && Date.now() < cached.expiresAt) {
       return cached.snapshot;
@@ -792,7 +874,9 @@ export default async function plugin(bb: BbPluginApi) {
     ).filter((entry): entry is readonly [AnswerKind, ReadFile] => entry[1] !== null);
     if (candidates.length === 0) {
       const snapshot: FileSnapshot = { kind: "none" };
-      setBounded(readCache, threadId, { snapshot, expiresAt: Date.now() + REMOTE_READ_TTL_MS });
+      if ((readGeneration.get(threadId) ?? 0) === generation) {
+        setBounded(readCache, threadId, { snapshot, expiresAt: Date.now() + REMOTE_READ_TTL_MS });
+      }
       return snapshot;
     }
     const [kind, file] = candidates.reduce((a, b) =>
@@ -813,20 +897,23 @@ export default async function plugin(bb: BbPluginApi) {
       hostId: await resolveThreadHostId(threadId, location),
       done: doneList(doneFile),
     };
-    setBounded(readCache, threadId, { snapshot, expiresAt: Date.now() + REMOTE_READ_TTL_MS });
+    if ((readGeneration.get(threadId) ?? 0) === generation) {
+      setBounded(readCache, threadId, { snapshot, expiresAt: Date.now() + REMOTE_READ_TTL_MS });
+    }
     return snapshot;
   }
 
   async function loadSnapshot(threadId: string): Promise<FileSnapshot> {
     const existing = inFlightReads.get(threadId);
     if (existing !== undefined) return existing;
+    const generation = readGeneration.get(threadId) ?? 0;
     const promise = (async (): Promise<FileSnapshot> => {
       const location = await getLocation(threadId);
       if (location === null) return { kind: "none" };
       if (await isLocalHost(location.storageHostId)) {
-        return loadSnapshotLocal(threadId, location);
+        return loadSnapshotLocal(threadId, location, generation);
       }
-      return loadSnapshotRemote(threadId, location);
+      return loadSnapshotRemote(threadId, location, generation);
     })().finally(() => {
       if (inFlightReads.get(threadId) === promise) inFlightReads.delete(threadId);
     });
@@ -843,16 +930,20 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   async function onTurnEnded(threadId: string): Promise<void> {
+    const epochAtEnd = turnEpoch.get(threadId) ?? 0;
     invalidateRead(threadId);
     try {
       await loadSnapshot(threadId);
     } catch {
       // Ignore unavailable or oversized answer files during background capture.
     }
-    try {
-      await finalizeHistory(threadId);
-    } catch {
-      // Ignore closed database handles during plugin reload.
+    // Skip finalizing if a newer turn started while reading, so Turn 1 cannot finalize Turn 2's draft row.
+    if ((turnEpoch.get(threadId) ?? 0) === epochAtEnd) {
+      try {
+        await finalizeHistory(threadId);
+      } catch {
+        // Ignore closed database handles during plugin reload.
+      }
     }
     publishChanged(threadId);
   }
@@ -866,6 +957,7 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   bb.events.on("thread.active", ({ thread }) => {
+    setBounded(turnEpoch, thread.id, (turnEpoch.get(thread.id) ?? 0) + 1);
     invalidateRead(thread.id);
     void finalizeHistory(thread.id).catch(() => {});
   });
@@ -908,10 +1000,10 @@ export default async function plugin(bb: BbPluginApi) {
       const history =
         snapshot.kind === "html"
           ? getHistorySummary(threadId)
-          : { historyCount: 0, latestHistoryId: null };
+          : { historyCount: 0, latestHistoryId: null, historyVersion: "" };
       const version =
         snapshot.kind === "html"
-          ? `${snapshot.baseVersion}:${history.latestHistoryId ?? 0}:${history.historyCount}`
+          ? `${snapshot.baseVersion}:${history.historyVersion}`
           : snapshot.baseVersion;
       if (version === knownVersion) return { kind: "unchanged" };
       return {
@@ -925,6 +1017,7 @@ export default async function plugin(bb: BbPluginApi) {
         done: snapshot.done,
         historyCount: history.historyCount,
         latestHistoryId: history.latestHistoryId,
+        historyVersion: history.historyVersion,
       };
     },
     history: async ({ threadId, limit, beforeId }) => {
