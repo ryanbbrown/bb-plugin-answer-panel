@@ -8,7 +8,7 @@ import {
   useRealtimeConnectionState,
   useRpc,
 } from "@get-bb/plugin-sdk/app";
-import { NativeHtml, type AnswerHistoryController } from "./native-html";
+import { HistoryBar, NativeHtml, type AnswerHistoryController } from "./native-html";
 import type { Answer, HistoryEntry, rpcContract } from "./server";
 
 const FALLBACK_POLL_MS = 15_000;
@@ -270,7 +270,7 @@ function mergeFreshEntries(
   return { entries: [...fresh, ...older], keptOlder: true };
 }
 
-/** Manages browsing past versions of the top Answer section without losing live sections below. */
+/** Manages browsing past full snapshots of the HTML answer panel. */
 function useAnswerHistory(
   threadId: string,
   isHtml: boolean,
@@ -400,7 +400,7 @@ function useAnswerHistory(
     }
   }, [isHtml, historyCount]);
 
-  // Refresh history only when historyVersion changes (never on For you, Running, or Done edits).
+  // Refresh history only when historyVersion changes (never on post-finalization Running-only or Done edits).
   useEffect(() => {
     const prevLatestId = prevLatestIdRef.current;
     const prevCount = prevHistoryCountRef.current;
@@ -650,13 +650,13 @@ function AnswerTab({ threadId }: { threadId: string }) {
   if (answer.kind === "html") {
     return (
       <div className="flex size-full flex-col">
+        <HistoryBar history={history} />
         <div className="min-h-0 flex-1 overflow-auto p-4">
           <NativeHtml
             content={answer.content}
             baseUrl={answer.baseUrl}
             threadId={threadId}
             hostId={answer.hostId}
-            storageRootPath={answer.storageRootPath}
             hiddenTopics={done.hidden}
             onDone={done.markDone}
             history={history}

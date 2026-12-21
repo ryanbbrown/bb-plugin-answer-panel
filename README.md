@@ -34,9 +34,9 @@ The pane hides each "For you" topic whose heading is in `answer-done.json`, also
 
 ## Answer history
 
-For HTML answers with a top `<h2>Answer</h2>` section, the server saves up to the latest 100 versions of that section in the plugin's SQLite database, along with the page's `<style>` blocks, capture time, and the first line of the latest user message. It captures updates on `thread.idle`, `thread.failed`, and reads, collapses edits made within the same turn, skips unchanged answers (such as `For you` or `Running` updates), and removes a thread's history when the thread is deleted.
+For non-empty HTML answers, the server saves up to the latest 100 full snapshots in the plugin's SQLite database, including the entire `answer.html` content, the thread's `answer-done.json` list at capture time, the capture time, and the first line of the latest user message. It captures updates on `thread.idle`, `thread.failed`, and reads, collapses edits made within the same turn, skips post-finalization `Running`-only updates and `Done` clicks, and removes a thread's history when the thread is deleted.
 
-When more than one version exists, `<h2>Answer</h2>` shows `‹`, the current position, `›`, and `All`. Stepping with `‹` and `›` replaces only the `Answer` body and shows a single-line timestamp and prompt preview banner while keeping `For you` and `Running` live below. `All` shows a scrollable newest-first feed of past answers. If a new answer arrives while browsing history, the pane keeps your current view and shows a `New answer` button to jump to latest.
+When more than one snapshot exists, a fixed bar at the top of the pane shows `‹`, the current position, `›`, and `All`. Stepping with `‹` and `›` renders the full historical snapshot read-only (including `Specs`, `Answer`, `For you`, `Running`, and the `Done` state at capture time, without `Done` buttons) along with a compact timestamp and prompt preview banner. `All` renders a newest-first feed of past snapshots in the pane's scroll area. Older rows captured before full snapshots show an `Answer only` badge. If a new snapshot arrives while browsing history, the pane keeps your current view and shows a `New answer` button to jump to latest.
 
 ## Updates
 

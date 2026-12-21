@@ -32,7 +32,7 @@ const answerSchema = z.discriminatedUnion("kind", [
       done: z.array(z.string()),
       historyCount: z.number().int().nonnegative(),
       latestHistoryId: z.number().int().positive().nullable(),
-      // Changes only when answer_history rows change (not on For you, Running, or Done edits).
+      // Changes only when answer_history rows change (not on post-finalization Running-only or Done edits).
       historyVersion: z.string(),
     })
     .strict(),
@@ -42,8 +42,10 @@ export type Answer = z.infer<typeof answerSchema>;
 const historyEntrySchema = z
   .object({
     id: z.number().int().positive(),
-    answerHtml: z.string(),
+    html: z.string(),
     stylesCss: z.string(),
+    done: z.array(z.string()),
+    isFullSnapshot: z.boolean(),
     promptPreview: z.string().nullable(),
     recordedAtMs: z.number(),
   })
@@ -188,6 +190,78 @@ export function extractAnswerSection(content: string): ExtractedAnswerSection | 
   };
 }
 
+/**
+ * Removes any <h2>Running</h2> section and its adjacent section-divider <hr>.
+ * Keeps everything else (including <style>, Specs, Answer, and For you) intact.
+ */
+export function stripRunningSection(content: string): string {
+  let current = content;
+  while (true) {
+    const masked = maskNonRendered(current);
+    const markers = findMarkers(masked, current.length);
+    const onlyGap = (a: Marker, b: Marker): boolean => masked.slice(a.end, b.start).trim() === "";
+    const runningIdx = markers.findIndex(
+      (marker) => marker.tag === "h2" && marker.text.toLowerCase() === "running",
+    );
+    if (runningIdx < 0) return current;
+
+    let sectionEnd = runningIdx + 1;
+    while (markers[sectionEnd]!.tag !== "h2" && markers[sectionEnd]!.tag !== "end") sectionEnd++;
+
+    const hasNextH2 = markers[sectionEnd]!.tag === "h2";
+    let start = markers[runningIdx]!.start;
+    const end = markers[sectionEnd]!.start;
+    if (!hasNextH2) {
+      const before = runningIdx > 0 ? markers[runningIdx - 1] : undefined;
+      if (before?.tag === "hr" && onlyGap(before, markers[runningIdx]!)) {
+        start = before.start;
+      }
+    }
+    current = current.slice(0, start) + current.slice(end);
+  }
+}
+
+function hasRenderedContent(html: string): boolean {
+  const masked = maskNonRendered(html)
+    .replace(/<!doctype\b[^>]*>/gi, "")
+    .replace(/<head\b[\s\S]*?<\/head\s*>/gi, "")
+    .replace(/<\/?(html|body)\b[^>]*>/gi, "");
+  return masked.trim() !== "";
+}
+
+export interface ExtractedFullSnapshot {
+  snapshotHash: string;
+  fullHtml: string;
+  doneJson: string;
+  answerHtml: string;
+  stylesCss: string;
+  legacyAnswerHash: string | null;
+}
+
+/**
+ * Extracts a full-panel snapshot for history storage.
+ * Hashes everything outside <h2>Running</h2> (and its divider <hr>) when non-Running content is non-empty;
+ * falls back to hashing the full normalized HTML when the file contains only <h2>Running</h2>.
+ * Returns null only when the HTML file is empty/whitespace.
+ */
+export function extractFullSnapshot(content: string, done: readonly string[]): ExtractedFullSnapshot | null {
+  if (content.trim() === "") return null;
+  const stripped = stripRunningSection(content);
+  const hashSource = hasRenderedContent(stripped) ? stripped : content;
+  const normalized = hashSource.replace(/\r\n?/g, "\n").trim();
+  const snapshotHash = createHash("sha256").update(normalized, "utf8").digest("hex");
+  const legacyAnswer = extractAnswerSection(content);
+  const normalizedDone = done.map(headingKey);
+  return {
+    snapshotHash,
+    fullHtml: content,
+    doneJson: JSON.stringify(normalizedDone),
+    answerHtml: legacyAnswer?.answerHtml ?? "",
+    stylesCss: legacyAnswer?.stylesCss ?? extractStylesCss(content),
+    legacyAnswerHash: legacyAnswer?.answerHash ?? null,
+  };
+}
+
 const PROMPT_PREVIEW_MAX_CHARS = 240;
 
 /** First non-empty line, whitespace-collapsed, trimmed, capped at PROMPT_PREVIEW_MAX_CHARS. */
@@ -300,11 +374,19 @@ export const HISTORY_MIGRATIONS = [
     finalized INTEGER NOT NULL DEFAULT 0
   )`,
   `CREATE INDEX IF NOT EXISTS idx_answer_history_thread_id ON answer_history (thread_id, id DESC)`,
+  `ALTER TABLE answer_history ADD COLUMN full_html TEXT`,
+  `ALTER TABLE answer_history ADD COLUMN done_json TEXT`,
+  `ALTER TABLE answer_history ADD COLUMN baseline_hash TEXT`,
 ];
+
+type HistoryDatabase = ReturnType<BbPluginApi["storage"]["database"]>;
 
 interface HistoryTopRow {
   id: number;
   answer_hash: string;
+  baseline_hash: string | null;
+  full_html: string | null;
+  done_json: string | null;
   finalized: number;
 }
 
@@ -314,14 +396,311 @@ interface HistorySummaryRow {
   latest_id: number;
   latest_hash: string;
   latest_recorded_at_ms: number;
+  latest_is_full: number;
+  latest_full_len: number;
+  latest_done_len: number;
 }
 
 interface HistoryEntryRow {
   id: number;
   answer_html: string;
   styles_css: string;
+  full_html: string | null;
+  done_json: string | null;
   prompt_preview: string | null;
   recorded_at_ms: number;
+}
+
+function parseDoneJson(doneJson: string | null): string[] {
+  if (doneJson === null) return [];
+  try {
+    const value: unknown = JSON.parse(doneJson);
+    return Array.isArray(value)
+      ? value.filter((item): item is string => typeof item === "string").map(headingKey)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+export function createHistoryStore(db: HistoryDatabase) {
+  const stmtTopTwo = db.prepare<[string], HistoryTopRow>(
+    `SELECT id, answer_hash, baseline_hash, full_html, done_json, finalized FROM answer_history WHERE thread_id = ? ORDER BY id DESC LIMIT 2`,
+  );
+  const stmtSummary = db.prepare<[string, string, string], HistorySummaryRow>(
+    `SELECT
+       (SELECT COUNT(*) FROM answer_history WHERE thread_id = ?) AS count,
+       (SELECT COUNT(*) FROM answer_history WHERE thread_id = ? AND prompt_preview IS NOT NULL) AS prompt_count,
+       id AS latest_id,
+       answer_hash AS latest_hash,
+       recorded_at_ms AS latest_recorded_at_ms,
+       CASE WHEN full_html IS NOT NULL THEN 1 ELSE 0 END AS latest_is_full,
+       LENGTH(COALESCE(full_html, '')) AS latest_full_len,
+       LENGTH(COALESCE(done_json, '')) AS latest_done_len
+     FROM answer_history
+     WHERE thread_id = ?
+     ORDER BY id DESC
+     LIMIT 1`,
+  );
+  const stmtInsert = db.prepare<
+    [string, string, string, string, string, string, string | null, number, number]
+  >(
+    `INSERT INTO answer_history (
+      thread_id, answer_hash, answer_html, styles_css, full_html, done_json, prompt_preview, recorded_at_ms, finalized
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  );
+  const stmtUpdateOpen = db.prepare<[string, string, string, string, string, number, number]>(
+    `UPDATE answer_history
+     SET answer_hash = ?, baseline_hash = NULL, answer_html = ?, styles_css = ?, full_html = ?, done_json = ?, recorded_at_ms = ?
+     WHERE id = ?`,
+  );
+  const stmtSetBaselineHash = db.prepare<[string, number]>(
+    `UPDATE answer_history SET baseline_hash = ? WHERE id = ?`,
+  );
+  const stmtBackfillLegacy = db.prepare<[string, string, string, string, number]>(
+    `UPDATE answer_history
+     SET answer_hash = ?, full_html = ?, done_json = ?, styles_css = ?
+     WHERE id = ?`,
+  );
+  const stmtUpdatePromptPreview = db.prepare<[string, number, string]>(
+    `UPDATE answer_history SET prompt_preview = ? WHERE id = ? AND thread_id = ? AND prompt_preview IS NULL`,
+  );
+  const stmtDeleteById = db.prepare<[number]>(`DELETE FROM answer_history WHERE id = ?`);
+  const stmtFinalizeThread = db.prepare<[string]>(
+    `UPDATE answer_history SET finalized = 1 WHERE thread_id = ? AND finalized = 0`,
+  );
+  const stmtPruneThread = db.prepare<[string, string, number]>(
+    `DELETE FROM answer_history
+     WHERE thread_id = ?
+       AND id NOT IN (SELECT id FROM answer_history WHERE thread_id = ? ORDER BY id DESC LIMIT ?)`,
+  );
+  const stmtDeleteThread = db.prepare<[string]>(`DELETE FROM answer_history WHERE thread_id = ?`);
+  const stmtListLatest = db.prepare<[string, number], HistoryEntryRow>(
+    `SELECT id, answer_html, styles_css, full_html, done_json, prompt_preview, recorded_at_ms
+     FROM answer_history
+     WHERE thread_id = ?
+     ORDER BY id DESC
+     LIMIT ?`,
+  );
+  const stmtListBefore = db.prepare<[string, number, number], HistoryEntryRow>(
+    `SELECT id, answer_html, styles_css, full_html, done_json, prompt_preview, recorded_at_ms
+     FROM answer_history
+     WHERE thread_id = ? AND id < ?
+     ORDER BY id DESC
+     LIMIT ?`,
+  );
+  const insertAndPrune = db.transaction(
+    (
+      threadId: string,
+      snapshot: ExtractedFullSnapshot,
+      recordedAtMs: number,
+    ): number => {
+      const info = stmtInsert.run(
+        threadId,
+        snapshot.snapshotHash,
+        snapshot.answerHtml,
+        snapshot.stylesCss,
+        snapshot.fullHtml,
+        snapshot.doneJson,
+        null,
+        recordedAtMs,
+        0,
+      );
+      stmtPruneThread.run(threadId, threadId, MAX_HISTORY_PER_THREAD);
+      return Number(info.lastInsertRowid);
+    },
+  );
+
+  function matchesFullRow(row: HistoryTopRow, snapshotHash: string): boolean {
+    return (
+      row.full_html !== null &&
+      (row.answer_hash === snapshotHash ||
+        (row.baseline_hash !== null && row.baseline_hash === snapshotHash))
+    );
+  }
+
+  function recordSnapshot(
+    threadId: string,
+    content: string,
+    done: readonly string[],
+    modifiedAtMs: number | null,
+  ): number | null {
+    const snapshot = extractFullSnapshot(content, done);
+    if (snapshot === null) return null;
+    const recordedAtMs = modifiedAtMs !== null && modifiedAtMs > 0 ? modifiedAtMs : Date.now();
+    const top = stmtTopTwo.all(threadId);
+    const latest = top[0];
+    const previous = top[1];
+
+    if (latest !== undefined && latest.full_html === null) {
+      if (snapshot.legacyAnswerHash !== null && latest.answer_hash === snapshot.legacyAnswerHash) {
+        stmtBackfillLegacy.run(
+          snapshot.snapshotHash,
+          snapshot.fullHtml,
+          snapshot.doneJson,
+          snapshot.stylesCss,
+          latest.id,
+        );
+        return null;
+      }
+      if (latest.finalized === 0) {
+        if (previous !== undefined && matchesFullRow(previous, snapshot.snapshotHash)) {
+          stmtDeleteById.run(latest.id);
+          return null;
+        }
+        stmtUpdateOpen.run(
+          snapshot.snapshotHash,
+          snapshot.answerHtml,
+          snapshot.stylesCss,
+          snapshot.fullHtml,
+          snapshot.doneJson,
+          recordedAtMs,
+          latest.id,
+        );
+        return null;
+      }
+      return insertAndPrune(threadId, snapshot, recordedAtMs);
+    }
+
+    if (
+      latest !== undefined &&
+      latest.baseline_hash !== null &&
+      latest.baseline_hash === snapshot.snapshotHash
+    ) {
+      return null;
+    }
+
+    if (latest !== undefined && latest.answer_hash === snapshot.snapshotHash) {
+      if (
+        latest.finalized === 0 &&
+        (latest.baseline_hash !== null ||
+          latest.full_html !== snapshot.fullHtml ||
+          latest.done_json !== snapshot.doneJson)
+      ) {
+        stmtUpdateOpen.run(
+          snapshot.snapshotHash,
+          snapshot.answerHtml,
+          snapshot.stylesCss,
+          snapshot.fullHtml,
+          snapshot.doneJson,
+          recordedAtMs,
+          latest.id,
+        );
+      }
+      return null;
+    }
+
+    if (latest !== undefined && latest.finalized === 0) {
+      if (previous !== undefined && matchesFullRow(previous, snapshot.snapshotHash)) {
+        stmtDeleteById.run(latest.id);
+        return null;
+      }
+      stmtUpdateOpen.run(
+        snapshot.snapshotHash,
+        snapshot.answerHtml,
+        snapshot.stylesCss,
+        snapshot.fullHtml,
+        snapshot.doneJson,
+        recordedAtMs,
+        latest.id,
+      );
+      return null;
+    }
+
+    return insertAndPrune(threadId, snapshot, recordedAtMs);
+  }
+
+  const recordDoneBaseline = db.transaction(
+    (
+      threadId: string,
+      preDoneContent: string,
+      preDoneDone: readonly string[],
+      preDoneModifiedAtMs: number | null,
+      postDoneContent: string,
+    ): number | null => {
+      const insertedId = recordSnapshot(threadId, preDoneContent, preDoneDone, preDoneModifiedAtMs);
+      const postDoneSnapshot = extractFullSnapshot(postDoneContent, []);
+      if (postDoneSnapshot !== null) {
+        const latest = stmtTopTwo.all(threadId)[0];
+        if (latest !== undefined) {
+          stmtSetBaselineHash.run(postDoneSnapshot.snapshotHash, latest.id);
+        }
+      }
+      return insertedId;
+    },
+  );
+
+  return {
+    recordSnapshot,
+    recordDoneBaseline,
+
+    updatePromptPreview(threadId: string, rowId: number, preview: string): boolean {
+      const info = stmtUpdatePromptPreview.run(preview, rowId, threadId);
+      return info.changes > 0;
+    },
+
+    finalize(threadId: string): void {
+      stmtFinalizeThread.run(threadId);
+    },
+
+    deleteThread(threadId: string): void {
+      stmtDeleteThread.run(threadId);
+    },
+
+    getSummary(threadId: string): {
+      historyCount: number;
+      latestHistoryId: number | null;
+      historyVersion: string;
+    } {
+      try {
+        const row = stmtSummary.get(threadId, threadId, threadId);
+        if (row === undefined) {
+          return { historyCount: 0, latestHistoryId: null, historyVersion: "0:0" };
+        }
+        return {
+          historyCount: row.count,
+          latestHistoryId: row.latest_id,
+          historyVersion: `${row.count}:${row.latest_id}:${row.latest_hash.slice(0, 16)}:${row.latest_recorded_at_ms}:${row.prompt_count}:${row.latest_is_full}:${row.latest_full_len}:${row.latest_done_len}`,
+        };
+      } catch {
+        return { historyCount: 0, latestHistoryId: null, historyVersion: "0:0" };
+      }
+    },
+
+    list(
+      threadId: string,
+      limit: number,
+      beforeId: number | null,
+    ): { entries: HistoryEntry[]; hasMore: boolean } {
+      const rows =
+        beforeId === null
+          ? stmtListLatest.all(threadId, limit + 1)
+          : stmtListBefore.all(threadId, beforeId, limit + 1);
+      const hasMore = rows.length > limit;
+      const entries: HistoryEntry[] = rows.slice(0, limit).map((row) =>
+        row.full_html === null
+          ? {
+              id: row.id,
+              html: `<h2>Answer</h2>\n${row.answer_html}`,
+              stylesCss: row.styles_css,
+              done: [],
+              isFullSnapshot: false,
+              promptPreview: row.prompt_preview,
+              recordedAtMs: row.recorded_at_ms,
+            }
+          : {
+              id: row.id,
+              html: row.full_html,
+              stylesCss: "",
+              done: parseDoneJson(row.done_json),
+              isFullSnapshot: true,
+              promptPreview: row.prompt_preview,
+              recordedAtMs: row.recorded_at_ms,
+            },
+      );
+      return { entries, hasMore };
+    },
+  };
 }
 
 interface FileStatKey {
@@ -446,70 +825,7 @@ function doneListFromContent(content: string | null): string[] {
 export default async function plugin(bb: BbPluginApi) {
   const db = bb.storage.database();
   bb.storage.migrate(db, HISTORY_MIGRATIONS);
-
-  const stmtTopTwo = db.prepare<[string], HistoryTopRow>(
-    `SELECT id, answer_hash, finalized FROM answer_history WHERE thread_id = ? ORDER BY id DESC LIMIT 2`,
-  );
-  const stmtSummary = db.prepare<[string, string, string], HistorySummaryRow>(
-    `SELECT
-       (SELECT COUNT(*) FROM answer_history WHERE thread_id = ?) AS count,
-       (SELECT COUNT(*) FROM answer_history WHERE thread_id = ? AND prompt_preview IS NOT NULL) AS prompt_count,
-       id AS latest_id,
-       answer_hash AS latest_hash,
-       recorded_at_ms AS latest_recorded_at_ms
-     FROM answer_history
-     WHERE thread_id = ?
-     ORDER BY id DESC
-     LIMIT 1`,
-  );
-  const stmtInsert = db.prepare<[string, string, string, string, string | null, number, number]>(
-    `INSERT INTO answer_history (
-      thread_id, answer_hash, answer_html, styles_css, prompt_preview, recorded_at_ms, finalized
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-  );
-  const stmtUpdateOpen = db.prepare<[string, string, string, number, number]>(
-    `UPDATE answer_history SET answer_hash = ?, answer_html = ?, styles_css = ?, recorded_at_ms = ? WHERE id = ?`,
-  );
-  const stmtUpdatePromptPreview = db.prepare<[string, number, string]>(
-    `UPDATE answer_history SET prompt_preview = ? WHERE id = ? AND thread_id = ? AND prompt_preview IS NULL`,
-  );
-  const stmtDeleteById = db.prepare<[number]>(`DELETE FROM answer_history WHERE id = ?`);
-  const stmtFinalizeThread = db.prepare<[string]>(
-    `UPDATE answer_history SET finalized = 1 WHERE thread_id = ? AND finalized = 0`,
-  );
-  const stmtPruneThread = db.prepare<[string, string, number]>(
-    `DELETE FROM answer_history
-     WHERE thread_id = ?
-       AND id NOT IN (SELECT id FROM answer_history WHERE thread_id = ? ORDER BY id DESC LIMIT ?)`,
-  );
-  const stmtDeleteThread = db.prepare<[string]>(`DELETE FROM answer_history WHERE thread_id = ?`);
-  const stmtListLatest = db.prepare<[string, number], HistoryEntryRow>(
-    `SELECT id, answer_html, styles_css, prompt_preview, recorded_at_ms
-     FROM answer_history
-     WHERE thread_id = ?
-     ORDER BY id DESC
-     LIMIT ?`,
-  );
-  const stmtListBefore = db.prepare<[string, number, number], HistoryEntryRow>(
-    `SELECT id, answer_html, styles_css, prompt_preview, recorded_at_ms
-     FROM answer_history
-     WHERE thread_id = ? AND id < ?
-     ORDER BY id DESC
-     LIMIT ?`,
-  );
-  const insertAndPrune = db.transaction(
-    (
-      threadId: string,
-      answerHash: string,
-      answerHtml: string,
-      stylesCss: string,
-      recordedAtMs: number,
-    ): number => {
-      const info = stmtInsert.run(threadId, answerHash, answerHtml, stylesCss, null, recordedAtMs, 0);
-      stmtPruneThread.run(threadId, threadId, MAX_HISTORY_PER_THREAD);
-      return Number(info.lastInsertRowid);
-    },
-  );
+  const historyStore = createHistoryStore(db);
 
   const locationCache = new Map<string, CachedLocation>();
   const readCache = new Map<string, CachedRead>();
@@ -570,10 +886,9 @@ export default async function plugin(bb: BbPluginApi) {
     const preview = await latestUserPromptPreview(threadId);
     if (preview === null) return;
     try {
-      const updated = await withHistoryLock(threadId, () => {
-        const info = stmtUpdatePromptPreview.run(preview, rowId, threadId);
-        return info.changes > 0;
-      });
+      const updated = await withHistoryLock(threadId, () =>
+        historyStore.updatePromptPreview(threadId, rowId, preview),
+      );
       if (updated) publishChanged(threadId);
     } catch {
       // Ignore closed database handles during plugin reload.
@@ -583,35 +898,15 @@ export default async function plugin(bb: BbPluginApi) {
   async function recordAnswerHistory(
     threadId: string,
     content: string,
+    done: readonly string[],
     modifiedAtMs: number | null,
     generation: number,
   ): Promise<void> {
     if ((readGeneration.get(threadId) ?? 0) !== generation) return;
-    const extracted = extractAnswerSection(content);
-    if (extracted === null) return;
-    const recordedAtMs = modifiedAtMs !== null && modifiedAtMs > 0 ? modifiedAtMs : Date.now();
     try {
       const insertedId = await withHistoryLock(threadId, () => {
         if ((readGeneration.get(threadId) ?? 0) !== generation) return null;
-        const top = stmtTopTwo.all(threadId);
-        const latest = top[0];
-        const previous = top[1];
-        if (latest !== undefined && latest.answer_hash === extracted.answerHash) return null;
-        if (latest !== undefined && latest.finalized === 0) {
-          if (previous !== undefined && previous.answer_hash === extracted.answerHash) {
-            stmtDeleteById.run(latest.id);
-            return null;
-          }
-          stmtUpdateOpen.run(extracted.answerHash, extracted.answerHtml, extracted.stylesCss, recordedAtMs, latest.id);
-          return null;
-        }
-        return insertAndPrune(
-          threadId,
-          extracted.answerHash,
-          extracted.answerHtml,
-          extracted.stylesCss,
-          recordedAtMs,
-        );
+        return historyStore.recordSnapshot(threadId, content, done, modifiedAtMs);
       });
       if (insertedId !== null) {
         void backfillPromptPreview(threadId, insertedId);
@@ -623,54 +918,14 @@ export default async function plugin(bb: BbPluginApi) {
 
   function finalizeHistory(threadId: string): Promise<void> {
     return withHistoryLock(threadId, () => {
-      stmtFinalizeThread.run(threadId);
+      historyStore.finalize(threadId);
     });
   }
 
   function deleteHistory(threadId: string): Promise<void> {
     return withHistoryLock(threadId, () => {
-      stmtDeleteThread.run(threadId);
+      historyStore.deleteThread(threadId);
     });
-  }
-
-  function getHistorySummary(threadId: string): {
-    historyCount: number;
-    latestHistoryId: number | null;
-    historyVersion: string;
-  } {
-    try {
-      const row = stmtSummary.get(threadId, threadId, threadId);
-      if (row === undefined) {
-        return { historyCount: 0, latestHistoryId: null, historyVersion: "0:0" };
-      }
-      return {
-        historyCount: row.count,
-        latestHistoryId: row.latest_id,
-        historyVersion: `${row.count}:${row.latest_id}:${row.latest_hash.slice(0, 16)}:${row.latest_recorded_at_ms}:${row.prompt_count}`,
-      };
-    } catch {
-      return { historyCount: 0, latestHistoryId: null, historyVersion: "0:0" };
-    }
-  }
-
-  function listHistory(
-    threadId: string,
-    limit: number,
-    beforeId: number | null,
-  ): { entries: HistoryEntry[]; hasMore: boolean } {
-    const rows =
-      beforeId === null
-        ? stmtListLatest.all(threadId, limit + 1)
-        : stmtListBefore.all(threadId, beforeId, limit + 1);
-    const hasMore = rows.length > limit;
-    const entries = rows.slice(0, limit).map((row) => ({
-      id: row.id,
-      answerHtml: row.answer_html,
-      stylesCss: row.styles_css,
-      promptPreview: row.prompt_preview,
-      recordedAtMs: row.recorded_at_ms,
-    }));
-    return { entries, hasMore };
   }
 
   const hostname = os.hostname();
@@ -769,11 +1024,13 @@ export default async function plugin(bb: BbPluginApi) {
     hostId: string,
     file: string,
     change: (current: ReadFile | null) => string | null,
-  ): Promise<void> {
+  ): Promise<{ wrote: boolean; before: ReadFile | null; after: string | null }> {
     for (let attempt = 0; attempt < 5; attempt++) {
       const current = await readIfPresent(rootPath, hostId, file);
       const content = change(current);
-      if (content === null) return;
+      if (content === null) {
+        return { wrote: false, before: current, after: null };
+      }
       const result = await bb.sdk.files.write({
         path: path.join(rootPath, file),
         rootPath,
@@ -782,7 +1039,9 @@ export default async function plugin(bb: BbPluginApi) {
         createParents: false,
         expectedSha256: current?.sha256 ?? null,
       });
-      if (result.outcome === "written") return;
+      if (result.outcome === "written") {
+        return { wrote: true, before: current, after: content };
+      }
     }
     throw new Error(`${file} kept changing; try again.`);
   }
@@ -838,8 +1097,9 @@ export default async function plugin(bb: BbPluginApi) {
     ]);
     if (file.sizeBytes > MAX_BYTES) throw new Error(`${ANSWER_FILES[kind]} is larger than 5 MiB.`);
     if (!file.isUtf8) throw new Error(`${ANSWER_FILES[kind]} is not UTF-8 text.`);
+    const done = doneListFromContent(doneFile?.isUtf8 ? doneFile.content : null);
     if (kind === "html" && (readGeneration.get(threadId) ?? 0) === generation) {
-      await recordAnswerHistory(threadId, file.content, file.modifiedAtMs, generation);
+      await recordAnswerHistory(threadId, file.content, done, file.modifiedAtMs, generation);
     }
     const snapshot: FileSnapshot = {
       kind,
@@ -849,7 +1109,7 @@ export default async function plugin(bb: BbPluginApi) {
       baseUrl: `/api/v1/threads/${encodeURIComponent(threadId)}/thread-storage/files/`,
       storageRootPath: location.storageRootPath,
       hostId,
-      done: doneListFromContent(doneFile?.isUtf8 ? doneFile.content : null),
+      done,
     };
     if ((readGeneration.get(threadId) ?? 0) === generation) {
       setBounded(readCache, threadId, { snapshot, expiresAt: Infinity, localStamp: stamp });
@@ -891,8 +1151,9 @@ export default async function plugin(bb: BbPluginApi) {
     );
     if (file.contentEncoding !== "utf8") throw new Error(`${ANSWER_FILES[kind]} is not UTF-8 text.`);
     if (file.sizeBytes > MAX_BYTES) throw new Error(`${ANSWER_FILES[kind]} is larger than 5 MiB.`);
+    const done = doneList(doneFile);
     if (kind === "html" && (readGeneration.get(threadId) ?? 0) === generation) {
-      await recordAnswerHistory(threadId, file.content, file.modifiedAtMs ?? null, generation);
+      await recordAnswerHistory(threadId, file.content, done, file.modifiedAtMs ?? null, generation);
     }
     const snapshot: FileSnapshot = {
       kind,
@@ -902,7 +1163,7 @@ export default async function plugin(bb: BbPluginApi) {
       baseUrl: `/api/v1/threads/${encodeURIComponent(threadId)}/thread-storage/files/`,
       storageRootPath,
       hostId: await resolveThreadHostId(threadId, location),
-      done: doneList(doneFile),
+      done,
     };
     if ((readGeneration.get(threadId) ?? 0) === generation) {
       setBounded(readCache, threadId, { snapshot, expiresAt: Date.now() + REMOTE_READ_TTL_MS });
@@ -1006,7 +1267,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (snapshot.kind === "none") return snapshot;
       const history =
         snapshot.kind === "html"
-          ? getHistorySummary(threadId)
+          ? historyStore.getSummary(threadId)
           : { historyCount: 0, latestHistoryId: null, historyVersion: "" };
       const version =
         snapshot.kind === "html"
@@ -1028,14 +1289,37 @@ export default async function plugin(bb: BbPluginApi) {
       };
     },
     history: async ({ threadId, limit, beforeId }) => {
-      return listHistory(threadId, limit ?? DEFAULT_HISTORY_LIMIT, beforeId ?? null);
+      return historyStore.list(threadId, limit ?? DEFAULT_HISTORY_LIMIT, beforeId ?? null);
     },
     markDone: async ({ threadId, heading }) => {
       const key = headingKey(heading);
       const { storageRootPath, hostId } = await bb.sdk.threads.storageLocation({ threadId });
-      await updateFile(storageRootPath, hostId, ANSWER_FILES.html, (file) =>
-        file === null || file.contentEncoding !== "utf8" ? null : removeTopic(file.content, key),
-      );
+      const insertedId = await withHistoryLock(threadId, async () => {
+        const preDoneFile = await readIfPresent(storageRootPath, hostId, DONE_FILE);
+        const preDone = doneList(preDoneFile);
+        const htmlResult = await updateFile(storageRootPath, hostId, ANSWER_FILES.html, (file) =>
+          file === null || file.contentEncoding !== "utf8" ? null : removeTopic(file.content, key),
+        );
+        if (!htmlResult.wrote || htmlResult.before === null || htmlResult.after === null) {
+          return null;
+        }
+        invalidateRead(threadId);
+        try {
+          return historyStore.recordDoneBaseline(
+            threadId,
+            htmlResult.before.content,
+            preDone,
+            htmlResult.before.modifiedAtMs ?? null,
+            htmlResult.after,
+          );
+        } catch {
+          // History capture must never break marking a topic as done.
+          return null;
+        }
+      });
+      if (insertedId !== null) {
+        void backfillPromptPreview(threadId, insertedId);
+      }
       await updateFile(storageRootPath, hostId, DONE_FILE, (file) => {
         const done = doneList(file);
         return done.includes(key) ? null : `${JSON.stringify([...done, key], null, 2)}\n`;
