@@ -17,7 +17,7 @@ const CACHED_REVALIDATE_MS = 120;
 const MAX_CACHED_ANSWERS = 64;
 const UNDO_MS = 5000;
 const HISTORY_PAGE_SIZE = 20;
-const MAX_HISTORY_LIMIT = 100;
+const MAX_HISTORY_LIMIT = 999;
 const NO_DONE: readonly string[] = [];
 
 type Shown = Exclude<Answer, { kind: "none" } | { kind: "unchanged" }>;

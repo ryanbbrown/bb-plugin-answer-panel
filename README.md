@@ -34,7 +34,7 @@ The pane hides each "For you" topic whose heading is in `answer-done.json`, also
 
 ## Answer history
 
-For non-empty HTML answers, the server saves up to the latest 100 full snapshots in the plugin's SQLite database, including the entire `answer.html` content, the thread's `answer-done.json` list at capture time, the capture time, and the first line of the latest user message. It captures updates on `thread.idle`, `thread.failed`, and reads, collapses edits made within the same turn, skips post-finalization `Running`-only updates and `Done` clicks, and removes a thread's history when the thread is deleted.
+For non-empty HTML answers, the server saves up to the latest 999 full snapshots in the plugin's SQLite database, including the entire `answer.html` content, the thread's `answer-done.json` list at capture time, the capture time, and the first line of the latest user message. It captures updates on `thread.idle`, `thread.failed`, and reads, collapses edits made within the same turn, skips post-finalization `Running`-only updates and `Done` clicks, and removes a thread's history when the thread is deleted.
 
 When more than one snapshot exists, a fixed bar at the top of the pane shows `‹`, the current position, `›`, and `All`. Stepping with `‹` and `›` renders the full historical snapshot read-only (including `Specs`, `Answer`, `For you`, `Running`, and the `Done` state at capture time, without `Done` buttons) along with a compact timestamp and prompt preview banner. `All` renders a newest-first feed of past snapshots in the pane's scroll area. Older rows captured before full snapshots show an `Answer only` badge. If a new snapshot arrives while browsing history, the pane keeps your current view and shows a `New answer` button to jump to latest.
 

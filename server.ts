@@ -10,6 +10,7 @@ const ANSWER_FILES = { markdown: "answer.md", html: "answer.html" } as const;
 /** JSON array of the "For you" topic headings that Ryan marked as done. */
 const DONE_FILE = "answer-done.json";
 const MAX_BYTES = 5 * 1024 * 1024;
+export const MAX_HISTORY_PER_THREAD = 999;
 
 const answerSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("none") }).strict(),
@@ -66,7 +67,7 @@ export const rpcContract = defineRpcContract({
     input: z
       .object({
         threadId: z.string().min(1).max(200),
-        limit: z.number().int().min(1).max(100).optional(),
+        limit: z.number().int().min(1).max(MAX_HISTORY_PER_THREAD).optional(),
         beforeId: z.number().int().positive().nullable().optional(),
       })
       .strict(),
@@ -357,7 +358,6 @@ const REMOTE_READ_TTL_MS = 2_000;
 const LOCAL_HOSTS_TTL_MS = 300_000;
 const ACTIVE_PUBLISH_THROTTLE_MS = 2_500;
 const MAX_CACHED_THREADS = 200;
-const MAX_HISTORY_PER_THREAD = 100;
 const DEFAULT_HISTORY_LIMIT = 20;
 const PROMPT_PREVIEW_PAGE_SIZE = 20;
 const PROMPT_PREVIEW_MAX_PAGES = 5;

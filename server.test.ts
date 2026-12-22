@@ -5,9 +5,11 @@ import Database from "better-sqlite3";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import plugin, {
   HISTORY_MIGRATIONS,
+  MAX_HISTORY_PER_THREAD,
   createHistoryStore,
   extractAnswerSection,
   extractFullSnapshot,
+  rpcContract,
   stripRunningSection,
   type Answer,
   type HistoryEntry,
@@ -752,6 +754,111 @@ describe("plugin RPC integration: markDone exclusion and baseline_hash", () => {
     assert.equal(afterRunning.kind, "html");
     assert.equal(afterRunning.historyCount, 1);
     assert.equal(afterRunning.historyVersion, initial.historyVersion);
+
+    h.db.close();
+  });
+});
+
+describe("history cap at 999", () => {
+  it("validates rpcContract.history.input.limit up to 999 and rejects 0 or 1000", () => {
+    assert.equal(MAX_HISTORY_PER_THREAD, 999);
+    assert.equal(rpcContract.history.input.safeParse({ threadId: "thr_cap", limit: 1 }).success, true);
+    assert.equal(rpcContract.history.input.safeParse({ threadId: "thr_cap", limit: 100 }).success, true);
+    assert.equal(rpcContract.history.input.safeParse({ threadId: "thr_cap", limit: 999 }).success, true);
+    assert.equal(rpcContract.history.input.safeParse({ threadId: "thr_cap", limit: 0 }).success, false);
+    assert.equal(rpcContract.history.input.safeParse({ threadId: "thr_cap", limit: 1000 }).success, false);
+  });
+
+  it("retains 999 snapshots per thread, paginates all 999, and prunes the oldest on the 1000th", () => {
+    const db = createMigratedDb();
+    const store = createHistoryStore(db);
+    const threadId = "thr_cap";
+    const otherThreadId = "thr_other";
+
+    store.recordSnapshot(otherThreadId, "<h2>Answer</h2>\n<p>Other thread</p>", [], 500);
+    store.finalize(otherThreadId);
+
+    for (let i = 1; i <= 999; i++) {
+      const id = store.recordSnapshot(threadId, `<h2>Answer</h2>\n<p>Reply ${i}</p>`, [], 1000 + i);
+      assert.ok(id !== null);
+      store.finalize(threadId);
+    }
+
+    assert.equal(store.getSummary(threadId).historyCount, 999);
+
+    const fullAt999 = store.list(threadId, 999, null);
+    assert.equal(fullAt999.entries.length, 999);
+    assert.equal(fullAt999.hasMore, false);
+    assert.equal(fullAt999.entries[0]!.html, "<h2>Answer</h2>\n<p>Reply 999</p>");
+    assert.equal(fullAt999.entries[998]!.html, "<h2>Answer</h2>\n<p>Reply 1</p>");
+
+    // Paginate through all 999 entries using beforeId and verify complete, contiguous ordering.
+    const paged: HistoryEntry[] = [];
+    let beforeId: number | null = null;
+    while (true) {
+      const page = store.list(threadId, 200, beforeId);
+      paged.push(...page.entries);
+      if (!page.hasMore) break;
+      beforeId = page.entries[page.entries.length - 1]!.id;
+    }
+    assert.equal(paged.length, 999);
+    assert.equal(paged[0]!.html, "<h2>Answer</h2>\n<p>Reply 999</p>");
+    assert.equal(paged[998]!.html, "<h2>Answer</h2>\n<p>Reply 1</p>");
+
+    // Inserting the 1000th snapshot caps count at 999 and prunes Reply 1.
+    const id1000 = store.recordSnapshot(threadId, "<h2>Answer</h2>\n<p>Reply 1000</p>", [], 2000);
+    assert.ok(id1000 !== null);
+    store.finalize(threadId);
+
+    const summaryAt1000 = store.getSummary(threadId);
+    assert.equal(summaryAt1000.historyCount, 999);
+    assert.equal(summaryAt1000.latestHistoryId, id1000);
+
+    const fullAt1000 = store.list(threadId, 999, null);
+    assert.equal(fullAt1000.entries.length, 999);
+    assert.equal(fullAt1000.hasMore, false);
+    assert.equal(fullAt1000.entries[0]!.html, "<h2>Answer</h2>\n<p>Reply 1000</p>");
+    assert.equal(fullAt1000.entries[998]!.html, "<h2>Answer</h2>\n<p>Reply 2</p>");
+
+    // Pruning is scoped to the thread hitting the cap.
+    assert.equal(store.getSummary(otherThreadId).historyCount, 1);
+
+    db.close();
+  });
+
+  it("reports historyCount 999 and serves limit=999 over RPC at the 999/1000 boundary", async () => {
+    const threadId = "thr_rpc_cap";
+    const h = await createPluginHarness({ threadId });
+    const store = createHistoryStore(h.db);
+
+    for (let i = 1; i <= 999; i++) {
+      store.recordSnapshot(threadId, `<h2>Answer</h2>\n<p>Turn ${i}</p>`, [], 1000 + i);
+      store.finalize(threadId);
+    }
+
+    h.files.set(h.htmlPath, { content: "<h2>Answer</h2>\n<p>Turn 999</p>", modifiedAtMs: 1999 });
+    const at999 = await h.rpc.read({ threadId, knownVersion: null });
+    assert.equal(at999.kind, "html");
+    assert.equal(at999.historyCount, 999);
+
+    const listAt999 = await h.rpc.history({ threadId, limit: 999 });
+    assert.equal(listAt999.entries.length, 999);
+    assert.equal(listAt999.hasMore, false);
+    assert.equal(listAt999.entries[0]!.html, "<h2>Answer</h2>\n<p>Turn 999</p>");
+    assert.equal(listAt999.entries[998]!.html, "<h2>Answer</h2>\n<p>Turn 1</p>");
+
+    // Write the 1000th turn through the live plugin path and verify pruning to 999.
+    h.files.set(h.htmlPath, { content: "<h2>Answer</h2>\n<p>Turn 1000</p>", modifiedAtMs: 2000 });
+    h.emitActive();
+    const at1000 = await h.rpc.read({ threadId, knownVersion: null });
+    assert.equal(at1000.kind, "html");
+    assert.equal(at1000.historyCount, 999);
+
+    const listAt1000 = await h.rpc.history({ threadId, limit: 999 });
+    assert.equal(listAt1000.entries.length, 999);
+    assert.equal(listAt1000.hasMore, false);
+    assert.equal(listAt1000.entries[0]!.html, "<h2>Answer</h2>\n<p>Turn 1000</p>");
+    assert.equal(listAt1000.entries[998]!.html, "<h2>Answer</h2>\n<p>Turn 2</p>");
 
     h.db.close();
   });
