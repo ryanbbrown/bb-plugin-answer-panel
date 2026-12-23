@@ -32,7 +32,7 @@
   },
   "scripts": {
     "build": "bb plugin build",
-    "test": "node --test server.test.ts",
+    "test": "node --test server.test.ts sections.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "private": true

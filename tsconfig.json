@@ -19,6 +19,8 @@
   "include": [
     "server.ts",
     "server.test.ts",
+    "sections.ts",
+    "sections.test.ts",
     "app.tsx",
     "native-html.tsx"
   ]

@@ -7,6 +7,14 @@ import {
   useBbNavigate,
   type ExperimentalLiveFileTarget,
 } from "@get-bb/plugin-sdk/app";
+import {
+  CollapsedStateStore,
+  computeCollapsedNodes,
+  findCollapsedSectionKeysContaining,
+  findCollapsibleSections,
+  normalizeHeadingKey,
+  type CollapsibleSection,
+} from "./sections";
 import type { HistoryEntry } from "./server";
 
 export interface AnswerHistoryController {
@@ -35,7 +43,10 @@ export interface AnswerHistoryController {
 const BASE_CSS = `
 color:var(--foreground);font-size:14px;line-height:1.55;overflow-wrap:anywhere;
 h1,h2,h3,h4{line-height:1.3;margin:1.2em 0 .5em;font-weight:600}
-h1{font-size:1.35em}h2{font-size:1.15em}h3{font-size:1em}
+h1{font-size:1.55em;font-weight:700;letter-spacing:-.015em;margin:1.3em 0 .55em}
+h2{font-size:1.35em;font-weight:700;letter-spacing:-.01em;margin:1.25em 0 .5em}
+h3{font-size:1.15em;font-weight:600;letter-spacing:-.005em;margin:1.05em 0 .45em}
+h4{font-size:1.05em;font-weight:600;margin:.95em 0 .4em}
 .answer-pane-live>:first-child,.answer-pane-entry-body>:first-child{margin-top:0}
 p,ul,ol,table,pre{margin:.6em 0}
 ul,ol{padding-left:1.4em}ul{list-style:disc}ol{list-style:decimal}li{margin:.25em 0}
@@ -57,9 +68,18 @@ th{background:var(--muted);font-weight:600}
 blockquote{margin:.6em 0;padding-left:12px;border-left:3px solid var(--border);color:var(--muted-foreground)}
 img,svg{max-width:100%}
 b,strong{font-weight:700}
-.answer-pane-topic{display:flex;align-items:baseline;gap:8px}
-.answer-pane-topic-text{flex:1;min-width:0}
-.answer-pane-done{flex:none;display:inline-flex;align-items:center;gap:4px;border:1px solid var(--border);border-radius:6px;padding:1px 8px;font-size:12px;font-weight:500;color:var(--muted-foreground);background:transparent;cursor:pointer}
+.answer-pane-collapsible{display:flex;align-items:flex-start;gap:6px;cursor:pointer;border-radius:6px;margin-left:-4px;margin-right:-4px;padding:2px 4px;transition:background-color 120ms ease}
+.answer-pane-collapsible:hover{background:color-mix(in srgb,var(--muted) 70%,transparent)}
+.answer-pane-collapsible.answer-pane-is-collapsed{margin-bottom:.3em}
+.answer-pane-collapse-btn{flex:none;display:inline-flex;align-items:center;justify-content:center;width:1.2em;height:1.3em;margin:0;padding:0;border:0;border-radius:4px;background:transparent;color:var(--muted-foreground);cursor:pointer;user-select:none}
+.answer-pane-collapsible:hover .answer-pane-collapse-btn,.answer-pane-collapse-btn:hover{color:var(--foreground)}
+.answer-pane-collapse-btn:focus-visible{outline:2px solid var(--primary);outline-offset:1px;color:var(--foreground)}
+.answer-pane-chevron{width:.85em;height:.85em;flex:none;transition:transform 140ms ease}
+.answer-pane-is-collapsed .answer-pane-chevron{transform:rotate(-90deg)}
+.answer-pane-heading-text,.answer-pane-topic-text{flex:1;min-width:0}
+.answer-pane-topic{display:flex;align-items:flex-start;gap:8px}
+.answer-pane-collapsible.answer-pane-topic{gap:6px}
+.answer-pane-done{flex:none;display:inline-flex;align-items:center;gap:4px;border:1px solid var(--border);border-radius:6px;padding:1px 8px;font-size:12px;font-weight:500;line-height:1.4;letter-spacing:normal;color:var(--muted-foreground);background:transparent;cursor:pointer;user-select:none}
 .answer-pane-done:hover{color:var(--foreground);background:var(--muted)}
 .answer-pane-history-btn{flex:none;display:inline-flex;align-items:center;justify-content:center;border:1px solid var(--border);border-radius:6px;padding:1px 7px;font-family:inherit;font-size:12px;font-weight:500;font-style:normal;line-height:1.4;letter-spacing:normal;text-transform:none;text-decoration:none;color:var(--muted-foreground);background:transparent;cursor:pointer;white-space:nowrap}
 .answer-pane-history-btn:hover:not(:disabled){color:var(--foreground);background:var(--muted)}
@@ -76,18 +96,44 @@ b,strong{font-weight:700}
 .answer-pane-history-feed-footer{display:flex;justify-content:center;padding:4px 0}
 .answer-pane-history-status{padding:10px 0;font-size:12px;color:var(--muted-foreground)}
 .answer-pane-hidden{display:none!important}
+.answer-pane-collapsed{display:none!important}
 `;
 
 const CHECK_ICON =
   '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>';
+const CHEVRON_ICON =
+  '<svg class="answer-pane-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>';
 
-/** Trimmed text with runs of whitespace collapsed; the identity of a topic heading. Same rule as the server. */
-function headingKey(text: string): string {
-  return text.replace(/\s+/g, " ").trim();
+const NON_COLLAPSIBLE_ANCESTOR = "table, details, summary, blockquote, button";
+const collapsedStore = new CollapsedStateStore();
+const revealTargetByHost = new WeakMap<HTMLElement, (target: Element) => void>();
+
+/** Reads normalized heading text while ignoring plugin-injected buttons and preserving link-slot text before portal mount. */
+function extractHeadingText(element: Element): string {
+  const parts: string[] = [];
+  const walk = (node: Node) => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      parts.push(node.textContent ?? "");
+      return;
+    }
+    if (!(node instanceof Element)) return;
+    if (node.classList.contains("answer-pane-done") || node.classList.contains("answer-pane-collapse-btn")) return;
+    if (
+      node.classList.contains("answer-pane-link-slot") &&
+      node instanceof HTMLElement &&
+      node.childNodes.length === 0
+    ) {
+      parts.push(node.dataset.answerPaneLinkText ?? "");
+      return;
+    }
+    for (const child of Array.from(node.childNodes)) walk(child);
+  };
+  walk(element);
+  return normalizeHeadingKey(parts.join(""));
 }
 
 function isForYou(element: Element): boolean {
-  return element.tagName === "H2" && headingKey(element.textContent ?? "").toLowerCase() === "for you";
+  return element.tagName === "H2" && extractHeadingText(element).toLowerCase() === "for you";
 }
 
 /** The "For you" <h2>, the element where its topics end, and its section divider <hr>. */
@@ -121,23 +167,161 @@ function forYouHeadings(container: HTMLElement): HTMLElement[] {
   return headings;
 }
 
+function findEnclosingH2Text(parent: HTMLElement, container: HTMLElement): string {
+  let cursor: HTMLElement | null = parent;
+  while (cursor !== null && cursor !== container) {
+    let sibling = cursor.previousElementSibling;
+    while (sibling !== null) {
+      if (sibling.tagName === "H2") return extractHeadingText(sibling);
+      sibling = sibling.previousElementSibling;
+    }
+    cursor = cursor.parentElement;
+  }
+  return "";
+}
+
+/** Wraps non-whitespace text nodes inside collapsible h2/h3 sections so they can be collapsed cleanly. */
+function wrapSectionTextNodes(parent: HTMLElement): void {
+  let afterHeading = false;
+  for (const node of Array.from(parent.childNodes)) {
+    if (node instanceof Element) {
+      if (node.tagName === "H2" || node.tagName === "H3") afterHeading = true;
+      else if (node.tagName === "H1") afterHeading = false;
+      continue;
+    }
+    if (!afterHeading || node.nodeType !== Node.TEXT_NODE) continue;
+    if ((node.textContent ?? "").trim() === "") continue;
+    const span = document.createElement("span");
+    span.className = "answer-pane-text-node";
+    node.replaceWith(span);
+    span.append(node);
+  }
+}
+
+/** Collects collapsible <h2> and <h3> sections across the container (excluding tables, details, blockquotes, and buttons). */
+function collectCollapsibleSections(container: HTMLElement): CollapsibleSection<Element>[] {
+  const parents: HTMLElement[] = [];
+  const seenParents = new Set<HTMLElement>();
+  for (const heading of Array.from(container.querySelectorAll("h2, h3"))) {
+    if (!(heading instanceof HTMLElement)) continue;
+    if (heading.closest(NON_COLLAPSIBLE_ANCESTOR) !== null) continue;
+    const parent = heading.parentElement;
+    if (parent === null || seenParents.has(parent)) continue;
+    seenParents.add(parent);
+    parents.push(parent);
+  }
+  const seenKeys = new Map<string, number>();
+  const sections: CollapsibleSection<Element>[] = [];
+  for (const parent of parents) {
+    wrapSectionTextNodes(parent);
+    const items = Array.from(parent.children).map((child) => ({
+      node: child,
+      tagName: child.tagName,
+      text: child.tagName === "H2" || child.tagName === "H3" ? extractHeadingText(child) : "",
+    }));
+    const enclosingH2 = parent === container ? "" : findEnclosingH2Text(parent, container);
+    sections.push(...findCollapsibleSections(items, enclosingH2, seenKeys));
+  }
+  return sections;
+}
+
+/** Adds collapse toggle controls and header click handlers to collapsible <h2> and <h3> headings. */
+function setupCollapsibleHeadings(
+  sections: readonly CollapsibleSection<Element>[],
+  onToggle: (key: string) => void,
+): void {
+  for (const section of sections) {
+    const heading = section.heading;
+    if (!(heading instanceof HTMLElement)) continue;
+    heading.dataset.answerPaneCollapseKey = section.key;
+
+    const text = document.createElement("span");
+    text.className = "answer-pane-heading-text";
+    text.append(...Array.from(heading.childNodes));
+
+    const toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.className = "answer-pane-collapse-btn";
+    toggle.setAttribute("aria-expanded", "true");
+    toggle.innerHTML = CHEVRON_ICON;
+    toggle.addEventListener("click", (event) => {
+      event.stopPropagation();
+      onToggle(section.key);
+    });
+
+    heading.classList.add("answer-pane-collapsible");
+    heading.append(toggle, text);
+
+    heading.addEventListener("click", (event) => {
+      if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      const target = event.target instanceof Element ? event.target : null;
+      if (target === null || target.closest("a, button, [role='button'], .answer-pane-link-slot") !== null) return;
+      const selection = window.getSelection();
+      if (
+        selection !== null &&
+        !selection.isCollapsed &&
+        (heading.contains(selection.anchorNode) || heading.contains(selection.focusNode))
+      ) {
+        return;
+      }
+      onToggle(section.key);
+    });
+  }
+}
+
+/** Applies the current collapsed section keys to the rendered DOM without touching Done visibility. */
+function applyCollapsedSections(
+  container: HTMLElement,
+  sections: readonly CollapsibleSection<Element>[],
+  collapsedKeys: ReadonlySet<string>,
+): void {
+  const collapsedNodes = computeCollapsedNodes(sections, collapsedKeys);
+  for (const element of Array.from(container.querySelectorAll(".answer-pane-collapsed"))) {
+    if (!collapsedNodes.has(element)) {
+      element.classList.remove("answer-pane-collapsed");
+    }
+  }
+  for (const node of collapsedNodes) {
+    node.classList.add("answer-pane-collapsed");
+  }
+  for (const section of sections) {
+    const heading = section.heading;
+    if (!(heading instanceof HTMLElement)) continue;
+    const collapsed = collapsedKeys.has(section.key);
+    heading.classList.toggle("answer-pane-is-collapsed", collapsed);
+    const toggle = heading.querySelector(":scope > .answer-pane-collapse-btn");
+    if (toggle instanceof HTMLButtonElement) {
+      toggle.setAttribute("aria-expanded", collapsed ? "false" : "true");
+      const action = collapsed ? "Expand" : "Collapse";
+      toggle.setAttribute("aria-label", section.title !== "" ? `${action} ${section.title}` : `${action} section`);
+      toggle.title = `${action} section`;
+    }
+  }
+}
+
 /** Adds a Done button to each "For you" topic heading, and keeps the heading's key in `data-answer-pane-topic`. */
 function addDoneButtons(container: HTMLElement, onDone: (key: string) => void): void {
   for (const heading of forYouHeadings(container)) {
-    const key = headingKey(heading.textContent ?? "");
+    const key = extractHeadingText(heading);
     if (key === "") continue;
     heading.dataset.answerPaneTopic = key;
-    const text = document.createElement("span");
-    text.className = "answer-pane-topic-text";
-    text.append(...Array.from(heading.childNodes));
+    if (heading.querySelector(":scope > .answer-pane-heading-text") === null) {
+      const text = document.createElement("span");
+      text.className = "answer-pane-topic-text";
+      text.append(...Array.from(heading.childNodes));
+      heading.append(text);
+    }
     const button = document.createElement("button");
     button.type = "button";
     button.className = "answer-pane-done";
     button.title = "Mark as done";
     button.innerHTML = `${CHECK_ICON}Done`;
-    button.addEventListener("click", () => onDone(key));
+    button.addEventListener("click", (event) => {
+      event.stopPropagation();
+      onDone(key);
+    });
     heading.classList.add("answer-pane-topic");
-    heading.append(text, button);
+    heading.append(button);
   }
 }
 
@@ -150,7 +334,7 @@ function applyHiddenTopics(container: HTMLElement, hiddenTopics: ReadonlySet<str
   if (section === null) return;
   const headings = forYouHeadings(container);
   const hidden = headings.map((heading) =>
-    hiddenTopics.has(heading.dataset.answerPaneTopic ?? headingKey(heading.textContent ?? "")),
+    hiddenTopics.has(heading.dataset.answerPaneTopic ?? extractHeadingText(heading)),
   );
   const lastVisible = hidden.lastIndexOf(false);
   for (let i = 0; i < headings.length; i++) {
@@ -187,7 +371,7 @@ const MIN_COLUMN_WIDTH = 40;
 type ColumnWidths = Map<string, number[]>;
 
 function headerKey(row: HTMLTableRowElement): string {
-  return Array.from(row.cells, (cell) => `${cell.colSpan}:${headingKey(cell.textContent ?? "")}`).join("|");
+  return Array.from(row.cells, (cell) => `${cell.colSpan}:${normalizeHeadingKey(cell.textContent ?? "")}`).join("|");
 }
 
 /** Gives the table fixed layout with a <colgroup> of widths in fractions of the table width, and returns its <col> elements. */
@@ -348,6 +532,8 @@ function prepare(content: string, baseUrl: string): { body: HTMLElement; css: st
     if (target === null) {
       slot.innerHTML = anchor.innerHTML;
     } else {
+      slot.className = "answer-pane-link-slot";
+      slot.dataset.answerPaneLinkText = anchor.textContent ?? "";
       links.push({ target, html: anchor.innerHTML, title: anchor.getAttribute("title") });
       slots.push(slot);
     }
@@ -575,10 +761,45 @@ function SnapshotFragment({
   columnWidths: ColumnWidths;
 }) {
   const root = useRef<HTMLDivElement>(null);
+  const sectionsRef = useRef<CollapsibleSection<Element>[]>([]);
   const [links, setLinks] = useState<Link[]>([]);
+  const [collapsedKeys, setCollapsedKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const collapsedKeysRef = useRef(collapsedKeys);
+  collapsedKeysRef.current = collapsedKeys;
+  const toggleCollapsedRef = useRef<(key: string) => void>(() => {});
+  toggleCollapsedRef.current = (key: string) => {
+    setCollapsedKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
   const scopeClass = `answer-pane-entry-${entry.id}`;
   const doneKey = entry.done.join("\0");
   const doneSet = useMemo(() => new Set(entry.done), [doneKey]);
+
+  useLayoutEffect(() => {
+    const container = root.current;
+    if (container === null) return;
+    revealTargetByHost.set(container, (target) => {
+      const toExpand = findCollapsedSectionKeysContaining(
+        sectionsRef.current,
+        collapsedKeysRef.current,
+        target,
+        (node, el) => node.contains(el),
+      );
+      if (toExpand.length === 0) return;
+      const nextKeys = new Set(collapsedKeysRef.current);
+      for (const key of toExpand) nextKeys.delete(key);
+      collapsedKeysRef.current = nextKeys;
+      applyCollapsedSections(container, sectionsRef.current, nextKeys);
+      setCollapsedKeys(nextKeys);
+    });
+    return () => {
+      revealTargetByHost.delete(container);
+    };
+  }, []);
 
   useLayoutEffect(() => {
     const container = root.current;
@@ -593,6 +814,9 @@ function SnapshotFragment({
     }
     container.replaceChildren(...children);
     const stopFit = makeColumnsResizable(container, columnWidths);
+    const sections = collectCollapsibleSections(container);
+    sectionsRef.current = sections;
+    setupCollapsibleHeadings(sections, (key) => toggleCollapsedRef.current(key));
     setLinks(found.map((link, index) => ({ ...link, slot: slots[index]! })));
     return stopFit;
   }, [entry.id, entry.html, entry.stylesCss, baseUrl, columnWidths, scopeClass]);
@@ -602,6 +826,12 @@ function SnapshotFragment({
     if (container === null) return;
     applyHiddenTopics(container, doneSet);
   }, [entry.id, entry.html, entry.stylesCss, baseUrl, doneSet]);
+
+  useLayoutEffect(() => {
+    const container = root.current;
+    if (container === null) return;
+    applyCollapsedSections(container, sectionsRef.current, collapsedKeys);
+  }, [entry.id, entry.html, entry.stylesCss, baseUrl, collapsedKeys]);
 
   return (
     <>
@@ -633,9 +863,41 @@ function LiveHtml({
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const styleRef = useRef<HTMLStyleElement>(null);
+  const sectionsRef = useRef<CollapsibleSection<Element>[]>([]);
   const [links, setLinks] = useState<Link[]>([]);
+  const [collapsedKeys, setCollapsedKeys] = useState<ReadonlySet<string>>(() => collapsedStore.get(threadId));
+  const prevThreadRef = useRef(threadId);
+  if (prevThreadRef.current !== threadId) {
+    prevThreadRef.current = threadId;
+    setCollapsedKeys(collapsedStore.get(threadId));
+  }
   const onDoneRef = useRef(onDone);
   onDoneRef.current = onDone;
+  const toggleCollapsedRef = useRef<(key: string) => void>(() => {});
+  toggleCollapsedRef.current = (key: string) => {
+    setCollapsedKeys(collapsedStore.toggle(threadId, key));
+  };
+
+  useLayoutEffect(() => {
+    const container = containerRef.current;
+    if (container === null) return;
+    revealTargetByHost.set(container, (target) => {
+      const currentKeys = collapsedStore.get(threadId);
+      const toExpand = findCollapsedSectionKeysContaining(
+        sectionsRef.current,
+        currentKeys,
+        target,
+        (node, el) => node.contains(el),
+      );
+      if (toExpand.length === 0) return;
+      const nextKeys = collapsedStore.expand(threadId, toExpand);
+      applyCollapsedSections(container, sectionsRef.current, nextKeys);
+      setCollapsedKeys(nextKeys);
+    });
+    return () => {
+      revealTargetByHost.delete(container);
+    };
+  }, [threadId]);
 
   useLayoutEffect(() => {
     const container = containerRef.current;
@@ -644,8 +906,11 @@ function LiveHtml({
     const { body, css, links: found, slots } = prepare(content, baseUrl);
     styleEl.textContent = css.trim() !== "" ? `.answer-pane-live{${css}}` : "";
     container.replaceChildren(...Array.from(body.childNodes));
-    addDoneButtons(container, (key) => onDoneRef.current(key));
     const stopFit = makeColumnsResizable(container, columnWidths);
+    const sections = collectCollapsibleSections(container);
+    sectionsRef.current = sections;
+    setupCollapsibleHeadings(sections, (key) => toggleCollapsedRef.current(key));
+    addDoneButtons(container, (key) => onDoneRef.current(key));
     setLinks(found.map((link, index) => ({ ...link, slot: slots[index]! })));
     return stopFit;
   }, [content, baseUrl, columnWidths]);
@@ -655,6 +920,12 @@ function LiveHtml({
     if (container === null) return;
     applyHiddenTopics(container, hiddenTopics);
   }, [content, baseUrl, hiddenTopics]);
+
+  useLayoutEffect(() => {
+    const container = containerRef.current;
+    if (container === null) return;
+    applyCollapsedSections(container, sectionsRef.current, collapsedKeys);
+  }, [content, baseUrl, collapsedKeys]);
 
   return (
     <>
@@ -783,10 +1054,14 @@ export function NativeHtml({
         return;
       }
       const selector = `[id="${CSS.escape(id)}"]`;
-      const fragmentScope = anchor.closest(".answer-pane-entry-body");
-      (fragmentScope?.querySelector(selector) ?? container.querySelector(selector))?.scrollIntoView({
-        block: "start",
-      });
+      const fragmentScope = anchor.closest<HTMLElement>(".answer-pane-entry-body, .answer-pane-live");
+      const target = fragmentScope?.querySelector(selector) ?? container.querySelector(selector);
+      if (target === null) return;
+      const targetHost = target.closest<HTMLElement>(".answer-pane-entry-body, .answer-pane-live");
+      if (targetHost !== null) {
+        revealTargetByHost.get(targetHost)?.(target);
+      }
+      target.scrollIntoView({ block: "start" });
     };
     container.addEventListener("click", onClick);
     return () => container.removeEventListener("click", onClick);

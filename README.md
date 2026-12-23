@@ -19,6 +19,8 @@ Links in an HTML answer become BB links, with BB's right-click menu:
 
 Tables in an HTML answer always fit the pane width, and their cell text always wraps; the pane's table rules override the answer's own CSS for width, layout, `white-space`, `min-width`, and word breaking. Words break between letters only when a table cannot fit otherwise. Each column has a drag handle on the right edge of its first-row cell (not on the last column): dragging it moves width between that column and the next one. The pane keeps the widths of a table, by its first-row text, when the agent rewrites the answer, until the tab closes.
 
+Section headings (`<h2>` and `<h3>`) in an HTML answer that have content beneath them are collapsible: clicking a heading or its chevron collapses or expands the content beneath it while keeping the heading (and any `Done` button) visible. Collapse state is kept per thread across live answer rewrites and thread switches during the session.
+
 When both files exist, the tab shows the one written last. Files larger than 5 MiB are refused.
 
 ## Done button
