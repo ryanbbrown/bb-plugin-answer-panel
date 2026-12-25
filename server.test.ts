@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { mkdtemp, rm, utimes, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { describe, it } from "node:test";
 import Database from "better-sqlite3";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
@@ -218,14 +221,108 @@ describe("HISTORY_MIGRATIONS and legacy compatibility", () => {
 });
 
 describe("createHistoryStore state transitions", () => {
-  it("collapses same-turn edits, deletes reverted open rows, skips post-finalization Running edits, and captures For you changes across turns", () => {
+  it("creates a new row for every same-turn non-Running revision while updating Running-only edits in place", () => {
+    const base = [
+      "<style>.note { color: red; }</style>",
+      "<h2>Specs</h2>",
+      "<p>Spec v1</p>",
+      "<hr>",
+      "<h2>Answer</h2>",
+      "<p>First draft</p>",
+      "<hr>",
+      "<h2>For you</h2>",
+      "<h3>Topic A</h3>",
+      "<p>Details A</p>",
+      "<hr>",
+      "<h2>Running</h2>",
+      "<p>Step 1</p>",
+    ].join("\n");
+
+    const cases: Array<{
+      name: string;
+      nextHtml: string;
+      nextDone: string[];
+      expectNewRow: boolean;
+    }> = [
+      {
+        name: "Running-only edit updates open row in place",
+        nextHtml: base.replace("<p>Step 1</p>", "<p>Step 2</p>"),
+        nextDone: ["Earlier"],
+        expectNewRow: false,
+      },
+      {
+        name: "Answer edit inserts a new row and finalizes prior row",
+        nextHtml: base.replace("<p>First draft</p>", "<p>Revised answer</p>"),
+        nextDone: ["Earlier"],
+        expectNewRow: true,
+      },
+      {
+        name: "For you edit inserts a new row and finalizes prior row",
+        nextHtml: base.replace("<p>Details A</p>", "<p>Details B</p>"),
+        nextDone: ["Earlier", "Topic A"],
+        expectNewRow: true,
+      },
+      {
+        name: "Specs edit inserts a new row and finalizes prior row",
+        nextHtml: base.replace("<p>Spec v1</p>", "<p>Spec v2</p>"),
+        nextDone: ["Earlier"],
+        expectNewRow: true,
+      },
+      {
+        name: "style edit inserts a new row and finalizes prior row",
+        nextHtml: base.replace("color: red;", "color: blue;"),
+        nextDone: ["Earlier"],
+        expectNewRow: true,
+      },
+    ];
+
+    for (const tc of cases) {
+      const db = createMigratedDb();
+      const store = createHistoryStore(db);
+      const threadId = `thr_case_${tc.name}`;
+
+      const id1 = store.recordSnapshot(threadId, base, ["Earlier"], 1000);
+      assert.ok(id1 !== null, tc.name);
+
+      const id2 = store.recordSnapshot(threadId, tc.nextHtml, tc.nextDone, 1100);
+      if (tc.expectNewRow) {
+        assert.ok(id2 !== null && id2 > id1, tc.name);
+        assert.equal(store.getSummary(threadId).historyCount, 2, tc.name);
+        const rows = db
+          .prepare<[string], { id: number; finalized: number }>(
+            `SELECT id, finalized FROM answer_history WHERE thread_id = ? ORDER BY id ASC`,
+          )
+          .all(threadId);
+        assert.deepEqual(
+          rows,
+          [
+            { id: id1, finalized: 1 },
+            { id: id2, finalized: 0 },
+          ],
+          tc.name,
+        );
+        const listed = store.list(threadId, 10, null);
+        assert.equal(listed.entries[0]!.html, tc.nextHtml, tc.name);
+        assert.deepEqual(listed.entries[0]!.done, tc.nextDone, tc.name);
+        assert.equal(listed.entries[1]!.html, base, tc.name);
+      } else {
+        assert.equal(id2, null, tc.name);
+        assert.equal(store.getSummary(threadId).historyCount, 1, tc.name);
+        assert.equal(store.list(threadId, 10, null).entries[0]!.html, tc.nextHtml, tc.name);
+      }
+
+      db.close();
+    }
+  });
+
+  it("skips post-finalization Running edits, preserves same-turn reverts, and preserves unfinalized legacy rows on new revisions", () => {
     const db = createMigratedDb();
     const store = createHistoryStore(db);
     const threadId = "thr_1";
 
-    const turn1a = [
+    const v1 = [
       "<h2>Answer</h2>",
-      "<p>First draft</p>",
+      "<p>Answer v1</p>",
       "<hr>",
       "<h2>For you</h2>",
       "<h3>Topic A</h3>",
@@ -233,63 +330,53 @@ describe("createHistoryStore state transitions", () => {
       "<h2>Running</h2>",
       "<p>Step 1</p>",
     ].join("\n");
-    const turn1b = turn1a.replace("<p>Step 1</p>", "<p>Step 2</p>");
-    const turn1c = turn1b.replace("<p>First draft</p>", "<p>Final turn 1</p>");
+    const v2 = v1.replace("<p>Answer v1</p>", "<p>Answer v2</p>");
 
-    const id1 = store.recordSnapshot(threadId, turn1a, ["Earlier"], 1000);
+    const id1 = store.recordSnapshot(threadId, v1, ["Earlier"], 1000);
     assert.ok(id1 !== null);
-
-    // Same-turn Running edit updates full_html in place.
-    assert.equal(store.recordSnapshot(threadId, turn1b, ["Earlier"], 1100), null);
-    assert.equal(store.getSummary(threadId).historyCount, 1);
-    assert.equal(store.list(threadId, 10, null).entries[0]!.html, turn1b);
-
-    // Same-turn Answer edit collapses into the same open row.
-    assert.equal(store.recordSnapshot(threadId, turn1c, ["Earlier"], 1200), null);
-    assert.equal(store.getSummary(threadId).historyCount, 1);
-
-    // Finalize Turn 1.
     store.finalize(threadId);
     const afterTurn1 = store.getSummary(threadId);
 
     // Post-finalization Running-only update does not insert or bump historyVersion.
-    const postFinalRunning = turn1c.replace("<p>Step 2</p>", "<p>Step 3</p>");
+    const postFinalRunning = v1.replace("<p>Step 1</p>", "<p>Step 2</p>");
     assert.equal(store.recordSnapshot(threadId, postFinalRunning, ["Earlier"], 1500), null);
     assert.deepEqual(store.getSummary(threadId), afterTurn1);
 
-    // Turn 2: change ONLY "For you" (Answer stays identical) with an updated done list.
-    const turn2ForYou = [
-      "<h2>Answer</h2>",
-      "<p>Final turn 1</p>",
-      "<hr>",
-      "<h2>For you</h2>",
-      "<h3>Topic A</h3>",
-      "<h3>Topic B</h3>",
-      "<p>New decision needed</p>",
-      "<hr>",
-      "<h2>Running</h2>",
-      "<p>Step 3</p>",
-    ].join("\n");
-    const id2 = store.recordSnapshot(threadId, turn2ForYou, ["Earlier", "Topic A"], 2000);
+    // Editing to v2 and reverting back to v1 within an open turn preserves both v2 and the revert.
+    const id2 = store.recordSnapshot(threadId, v2, ["Earlier"], 2000);
     assert.ok(id2 !== null && id2 > id1);
-    assert.equal(store.getSummary(threadId).historyCount, 2);
-
-    // Reverting within the same open turn back to Turn 1's snapshot deletes the open row.
-    assert.equal(store.recordSnapshot(threadId, turn1c, ["Earlier"], 2100), null);
-    assert.equal(store.getSummary(threadId).historyCount, 1);
-    assert.equal(store.getSummary(threadId).latestHistoryId, id1);
-
-    // Re-applying Turn 2's For you change creates a new snapshot with its own done list.
-    const id3 = store.recordSnapshot(threadId, turn2ForYou, ["Earlier", "Topic A"], 2200);
-    assert.ok(id3 !== null);
+    const id3 = store.recordSnapshot(threadId, v1, ["Earlier"], 2100);
+    assert.ok(id3 !== null && id3 > id2);
     store.finalize(threadId);
 
     const listed = store.list(threadId, 10, null);
-    assert.equal(listed.entries.length, 2);
-    assert.equal(listed.entries[0]!.html, turn2ForYou);
-    assert.deepEqual(listed.entries[0]!.done, ["Earlier", "Topic A"]);
-    assert.equal(listed.entries[1]!.html, turn1c);
-    assert.deepEqual(listed.entries[1]!.done, ["Earlier"]);
+    assert.equal(listed.entries.length, 3);
+    assert.equal(listed.entries[0]!.html, v1);
+    assert.equal(listed.entries[1]!.html, v2);
+    assert.equal(listed.entries[2]!.html, v1);
+
+    // An unfinalized legacy row (full_html IS NULL) is finalized rather than overwritten when a new revision arrives.
+    const legacyHtml = "<h2>Answer</h2>\n<p>Legacy draft</p>";
+    const legacyExtracted = extractAnswerSection(legacyHtml)!;
+    const legacyInfo = db
+      .prepare(
+        `INSERT INTO answer_history (
+          thread_id, answer_hash, answer_html, styles_css, prompt_preview, recorded_at_ms, finalized
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run("thr_legacy_open", legacyExtracted.answerHash, legacyExtracted.answerHtml, "", "Prompt", 1000, 0);
+    const legacyId = Number(legacyInfo.lastInsertRowid);
+    const newId = store.recordSnapshot("thr_legacy_open", "<h2>Answer</h2>\n<p>New full answer</p>", [], 2000);
+    assert.ok(newId !== null && newId > legacyId);
+    const legacyRows = db
+      .prepare<[string], { id: number; finalized: number }>(
+        `SELECT id, finalized FROM answer_history WHERE thread_id = ? ORDER BY id ASC`,
+      )
+      .all("thr_legacy_open");
+    assert.deepEqual(legacyRows, [
+      { id: legacyId, finalized: 1 },
+      { id: newId, finalized: 0 },
+    ]);
 
     db.close();
   });
@@ -309,16 +396,18 @@ async function createPluginHarness(options: {
   db?: Database.Database;
   files?: Map<string, { content: string; modifiedAtMs: number }>;
   threadId: string;
+  storageRootPath?: string;
+  localHost?: boolean;
   onAfterRead?: (filePath: string) => void;
   onBeforeWrite?: (filePath: string) => Promise<void>;
 }) {
   const db = options.db ?? new Database(":memory:");
   const files = options.files ?? new Map<string, { content: string; modifiedAtMs: number }>();
-  const storageRootPath = `/virtual/storage/${options.threadId}`;
-  const hostId = "host_remote_test";
+  const storageRootPath = options.storageRootPath ?? `/virtual/storage/${options.threadId}`;
+  const hostId = options.localHost ? "host_local_test" : "host_remote_test";
   const threadId = options.threadId;
 
-  const eventHandlers = new Map<string, Array<(payload: unknown) => void>>();
+  const eventHandlers = new Map<string, Array<(payload: unknown) => unknown>>();
   const publishWaiters: Array<() => void> = [];
   const registered: { handlers?: TestRpcHandlers } = {};
 
@@ -353,7 +442,7 @@ async function createPluginHarness(options: {
       },
     },
     events: {
-      on: (event: string, handler: (payload: unknown) => void) => {
+      on: (event: string, handler: (payload: unknown) => unknown) => {
         const list = eventHandlers.get(event) ?? [];
         list.push(handler);
         eventHandlers.set(event, list);
@@ -366,7 +455,8 @@ async function createPluginHarness(options: {
     },
     sdk: {
       hosts: {
-        list: async () => [],
+        list: async () =>
+          options.localHost ? [{ id: hostId, name: os.hostname(), machineProviderId: null }] : [],
       },
       threads: {
         storageLocation: async () => ({ storageRootPath, hostId }),
@@ -442,6 +532,14 @@ async function createPluginHarness(options: {
     }
   }
 
+  async function emitThreadEvents(): Promise<void> {
+    await Promise.all(
+      (eventHandlers.get("experimental_thread.events") ?? []).map((fn) =>
+        Promise.resolve(fn({ thread: { id: threadId } })),
+      ),
+    );
+  }
+
   return {
     db,
     files,
@@ -451,6 +549,7 @@ async function createPluginHarness(options: {
     emitIdle,
     nextPublish,
     emitActive,
+    emitThreadEvents,
   };
 }
 
@@ -754,6 +853,88 @@ describe("plugin RPC integration: markDone exclusion and baseline_hash", () => {
     assert.equal(afterRunning.kind, "html");
     assert.equal(afterRunning.historyCount, 1);
     assert.equal(afterRunning.historyVersion, initial.historyVersion);
+
+    h.db.close();
+  });
+});
+
+describe("mid-turn background capture via experimental_thread.events", () => {
+  it("captures multiple same-turn Answer and For you revisions on local storage with no read RPC open", async () => {
+    const threadId = "thr_bg_local";
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), "answer-panel-bg-"));
+    const htmlFile = path.join(tmpDir, "answer.html");
+    const h = await createPluginHarness({ threadId, storageRootPath: tmpDir, localHost: true });
+
+    try {
+      const writeAt = async (content: string, sec: number) => {
+        await writeFile(htmlFile, content, "utf8");
+        await utimes(htmlFile, sec, sec);
+      };
+
+      const rev1 = [
+        "<h2>Answer</h2>",
+        "<p>Breakdown 1</p>",
+        "<hr>",
+        "<h2>For you</h2>",
+        "<h3>Item A</h3>",
+        "<hr>",
+        "<h2>Running</h2>",
+        "<p>Step 1</p>",
+      ].join("\n");
+      const rev2 = rev1.replace("<p>Breakdown 1</p>", "<p>Breakdown 2</p>");
+      const rev2Running = rev2.replace("<p>Step 1</p>", "<p>Step 2</p>");
+      const rev3 = rev2Running.replace("<h3>Item A</h3>", "<h3>Item A</h3>\n<h3>Item B</h3>");
+
+      h.emitActive();
+
+      // First event populates location/localStamp cache and captures rev1 without any rpc.read call.
+      await writeAt(rev1, 1_700_000_001);
+      await h.emitThreadEvents();
+
+      // Subsequent same-turn writes hit the fast fs.stat path immediately with no rpc.read call.
+      await writeAt(rev2, 1_700_000_002);
+      await h.emitThreadEvents();
+
+      // Running-only edit updates rev2 in place rather than adding a new entry.
+      await writeAt(rev2Running, 1_700_000_003);
+      await h.emitThreadEvents();
+
+      // For you edit adds a third revision in the same turn.
+      await writeAt(rev3, 1_700_000_004);
+      await h.emitThreadEvents();
+
+      await h.emitIdle();
+
+      const historyList = await h.rpc.history({ threadId, limit: 10 });
+      assert.equal(historyList.entries.length, 3);
+      assert.equal(historyList.entries[0]!.html, rev3);
+      assert.equal(historyList.entries[1]!.html, rev2Running);
+      assert.equal(historyList.entries[2]!.html, rev1);
+    } finally {
+      h.db.close();
+      await rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("captures mid-turn remote snapshots via experimental_thread.events with no read RPC open", async () => {
+    const threadId = "thr_bg_remote";
+    const h = await createPluginHarness({ threadId });
+
+    const rev1 = "<h2>Answer</h2>\n<p>Intermediate remote answer</p>";
+    const rev2 = "<h2>Answer</h2>\n<p>Final remote answer</p>";
+
+    h.emitActive();
+    h.files.set(h.htmlPath, { content: rev1, modifiedAtMs: 1000 });
+    await h.emitThreadEvents();
+
+    // Agent overwrites answer.html before turn ends; rev1 must already be saved in SQLite.
+    h.files.set(h.htmlPath, { content: rev2, modifiedAtMs: 2000 });
+    await h.emitIdle();
+
+    const historyList = await h.rpc.history({ threadId, limit: 10 });
+    assert.equal(historyList.entries.length, 2);
+    assert.equal(historyList.entries[0]!.html, rev2);
+    assert.equal(historyList.entries[1]!.html, rev1);
 
     h.db.close();
   });

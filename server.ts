@@ -424,8 +424,8 @@ function parseDoneJson(doneJson: string | null): string[] {
 }
 
 export function createHistoryStore(db: HistoryDatabase) {
-  const stmtTopTwo = db.prepare<[string], HistoryTopRow>(
-    `SELECT id, answer_hash, baseline_hash, full_html, done_json, finalized FROM answer_history WHERE thread_id = ? ORDER BY id DESC LIMIT 2`,
+  const stmtLatest = db.prepare<[string], HistoryTopRow>(
+    `SELECT id, answer_hash, baseline_hash, full_html, done_json, finalized FROM answer_history WHERE thread_id = ? ORDER BY id DESC LIMIT 1`,
   );
   const stmtSummary = db.prepare<[string, string, string], HistorySummaryRow>(
     `SELECT
@@ -465,7 +465,6 @@ export function createHistoryStore(db: HistoryDatabase) {
   const stmtUpdatePromptPreview = db.prepare<[string, number, string]>(
     `UPDATE answer_history SET prompt_preview = ? WHERE id = ? AND thread_id = ? AND prompt_preview IS NULL`,
   );
-  const stmtDeleteById = db.prepare<[number]>(`DELETE FROM answer_history WHERE id = ?`);
   const stmtFinalizeThread = db.prepare<[string]>(
     `UPDATE answer_history SET finalized = 1 WHERE thread_id = ? AND finalized = 0`,
   );
@@ -495,6 +494,7 @@ export function createHistoryStore(db: HistoryDatabase) {
       snapshot: ExtractedFullSnapshot,
       recordedAtMs: number,
     ): number => {
+      stmtFinalizeThread.run(threadId);
       const info = stmtInsert.run(
         threadId,
         snapshot.snapshotHash,
@@ -511,14 +511,6 @@ export function createHistoryStore(db: HistoryDatabase) {
     },
   );
 
-  function matchesFullRow(row: HistoryTopRow, snapshotHash: string): boolean {
-    return (
-      row.full_html !== null &&
-      (row.answer_hash === snapshotHash ||
-        (row.baseline_hash !== null && row.baseline_hash === snapshotHash))
-    );
-  }
-
   function recordSnapshot(
     threadId: string,
     content: string,
@@ -528,9 +520,7 @@ export function createHistoryStore(db: HistoryDatabase) {
     const snapshot = extractFullSnapshot(content, done);
     if (snapshot === null) return null;
     const recordedAtMs = modifiedAtMs !== null && modifiedAtMs > 0 ? modifiedAtMs : Date.now();
-    const top = stmtTopTwo.all(threadId);
-    const latest = top[0];
-    const previous = top[1];
+    const latest = stmtLatest.get(threadId);
 
     if (latest !== undefined && latest.full_html === null) {
       if (snapshot.legacyAnswerHash !== null && latest.answer_hash === snapshot.legacyAnswerHash) {
@@ -539,22 +529,6 @@ export function createHistoryStore(db: HistoryDatabase) {
           snapshot.fullHtml,
           snapshot.doneJson,
           snapshot.stylesCss,
-          latest.id,
-        );
-        return null;
-      }
-      if (latest.finalized === 0) {
-        if (previous !== undefined && matchesFullRow(previous, snapshot.snapshotHash)) {
-          stmtDeleteById.run(latest.id);
-          return null;
-        }
-        stmtUpdateOpen.run(
-          snapshot.snapshotHash,
-          snapshot.answerHtml,
-          snapshot.stylesCss,
-          snapshot.fullHtml,
-          snapshot.doneJson,
-          recordedAtMs,
           latest.id,
         );
         return null;
@@ -590,23 +564,6 @@ export function createHistoryStore(db: HistoryDatabase) {
       return null;
     }
 
-    if (latest !== undefined && latest.finalized === 0) {
-      if (previous !== undefined && matchesFullRow(previous, snapshot.snapshotHash)) {
-        stmtDeleteById.run(latest.id);
-        return null;
-      }
-      stmtUpdateOpen.run(
-        snapshot.snapshotHash,
-        snapshot.answerHtml,
-        snapshot.stylesCss,
-        snapshot.fullHtml,
-        snapshot.doneJson,
-        recordedAtMs,
-        latest.id,
-      );
-      return null;
-    }
-
     return insertAndPrune(threadId, snapshot, recordedAtMs);
   }
 
@@ -621,7 +578,7 @@ export function createHistoryStore(db: HistoryDatabase) {
       const insertedId = recordSnapshot(threadId, preDoneContent, preDoneDone, preDoneModifiedAtMs);
       const postDoneSnapshot = extractFullSnapshot(postDoneContent, []);
       if (postDoneSnapshot !== null) {
-        const latest = stmtTopTwo.all(threadId)[0];
+        const latest = stmtLatest.get(threadId);
         if (latest !== undefined) {
           stmtSetBaselineHash.run(postDoneSnapshot.snapshotHash, latest.id);
         }
@@ -1239,6 +1196,16 @@ export default async function plugin(bb: BbPluginApi) {
     void deleteHistory(thread.id).catch(() => {});
   });
 
+  async function captureAndPublish(threadId: string): Promise<void> {
+    invalidateRead(threadId);
+    try {
+      await loadSnapshot(threadId);
+    } catch {
+      // Ignore unavailable or oversized answer files during background capture.
+    }
+    publishChanged(threadId);
+  }
+
   bb.events.on("experimental_thread.events", async ({ thread }) => {
     const location = locationCache.get(thread.id);
     const cached = readCache.get(thread.id);
@@ -1246,19 +1213,19 @@ export default async function plugin(bb: BbPluginApi) {
       try {
         const stamp = await statLocalStamp(location.storageRootPath);
         if (sameLocalStamp(cached.localStamp, stamp)) return;
-        invalidateRead(thread.id);
-        publishChanged(thread.id);
+        setBounded(lastActivePublish, thread.id, Date.now());
+        await captureAndPublish(thread.id);
         return;
       } catch {
-        // Fall through to throttled invalidation if stat fails.
+        // Fall through to throttled capture if stat fails.
       }
     }
+    if (inFlightReads.has(thread.id)) return;
     const now = Date.now();
     const last = lastActivePublish.get(thread.id) ?? 0;
     if (now - last < ACTIVE_PUBLISH_THROTTLE_MS) return;
     setBounded(lastActivePublish, thread.id, now);
-    invalidateRead(thread.id);
-    publishChanged(thread.id);
+    await captureAndPublish(thread.id);
   });
 
   bb.rpc.register(rpcContract, {
