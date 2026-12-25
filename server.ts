@@ -241,14 +241,15 @@ export interface ExtractedFullSnapshot {
 
 /**
  * Extracts a full-panel snapshot for history storage.
- * Hashes everything outside <h2>Running</h2> (and its divider <hr>) when non-Running content is non-empty;
- * falls back to hashing the full normalized HTML when the file contains only <h2>Running</h2>.
+ * Hashes everything outside <h2>Running</h2> (and its divider <hr>) when non-Running content is non-empty,
+ * and uses a constant empty hash for Running-only documents so consecutive Running progress updates
+ * update the open row in place without accumulating extra history entries.
  * Returns null only when the HTML file is empty/whitespace.
  */
 export function extractFullSnapshot(content: string, done: readonly string[]): ExtractedFullSnapshot | null {
   if (content.trim() === "") return null;
   const stripped = stripRunningSection(content);
-  const hashSource = hasRenderedContent(stripped) ? stripped : content;
+  const hashSource = hasRenderedContent(stripped) ? stripped : "";
   const normalized = hashSource.replace(/\r\n?/g, "\n").trim();
   const snapshotHash = createHash("sha256").update(normalized, "utf8").digest("hex");
   const legacyAnswer = extractAnswerSection(content);
@@ -357,6 +358,7 @@ const UNAVAILABLE_LOCATION_TTL_MS = 2_000;
 const REMOTE_READ_TTL_MS = 2_000;
 const LOCAL_HOSTS_TTL_MS = 300_000;
 const ACTIVE_PUBLISH_THROTTLE_MS = 2_500;
+const IN_FLIGHT_RETRY_MS = 50;
 const MAX_CACHED_THREADS = 200;
 const DEFAULT_HISTORY_LIMIT = 20;
 const PROMPT_PREVIEW_PAGE_SIZE = 20;
@@ -561,6 +563,25 @@ export function createHistoryStore(db: HistoryDatabase) {
           latest.id,
         );
       }
+      return null;
+    }
+
+    // Replace an open Running-only placeholder row in place once real content arrives in the same turn.
+    if (
+      latest !== undefined &&
+      latest.finalized === 0 &&
+      latest.full_html !== null &&
+      !hasRenderedContent(stripRunningSection(latest.full_html))
+    ) {
+      stmtUpdateOpen.run(
+        snapshot.snapshotHash,
+        snapshot.answerHtml,
+        snapshot.stylesCss,
+        snapshot.fullHtml,
+        snapshot.doneJson,
+        recordedAtMs,
+        latest.id,
+      );
       return null;
     }
 
@@ -790,8 +811,17 @@ export default async function plugin(bb: BbPluginApi) {
   const readGeneration = new Map<string, number>();
   const turnEpoch = new Map<string, number>();
   const lastActivePublish = new Map<string, number>();
+  const activeCaptureTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const historyLocks = new Map<string, Promise<void>>();
   let nextReadGeneration = 1;
+
+  function clearActiveCaptureTimer(threadId: string): void {
+    const timer = activeCaptureTimers.get(threadId);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      activeCaptureTimers.delete(threadId);
+    }
+  }
 
   function withHistoryLock<T>(threadId: string, fn: () => Promise<T> | T): Promise<T> {
     const previous = historyLocks.get(threadId) ?? Promise.resolve();
@@ -921,6 +951,7 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   function evictThread(threadId: string): void {
+    clearActiveCaptureTimer(threadId);
     setBounded(readGeneration, threadId, nextReadGeneration++);
     locationCache.delete(threadId);
     readCache.delete(threadId);
@@ -1156,6 +1187,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   async function onTurnEnded(threadId: string): Promise<void> {
     const epochAtEnd = turnEpoch.get(threadId) ?? 0;
+    clearActiveCaptureTimer(threadId);
     invalidateRead(threadId);
     try {
       await loadSnapshot(threadId);
@@ -1164,6 +1196,7 @@ export default async function plugin(bb: BbPluginApi) {
     }
     // Skip finalizing if a newer turn started while reading, so Turn 1 cannot finalize Turn 2's draft row.
     if ((turnEpoch.get(threadId) ?? 0) === epochAtEnd) {
+      clearActiveCaptureTimer(threadId);
       try {
         await finalizeHistory(threadId);
       } catch {
@@ -1197,6 +1230,7 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   async function captureAndPublish(threadId: string): Promise<void> {
+    clearActiveCaptureTimer(threadId);
     invalidateRead(threadId);
     try {
       await loadSnapshot(threadId);
@@ -1206,26 +1240,46 @@ export default async function plugin(bb: BbPluginApi) {
     publishChanged(threadId);
   }
 
-  bb.events.on("experimental_thread.events", async ({ thread }) => {
-    const location = locationCache.get(thread.id);
-    const cached = readCache.get(thread.id);
+  function scheduleTrailingCapture(threadId: string, delayMs: number): void {
+    if (activeCaptureTimers.has(threadId)) return;
+    const timer = setTimeout(() => {
+      activeCaptureTimers.delete(threadId);
+      void runActiveCapture(threadId);
+    }, Math.max(0, delayMs));
+    timer.unref?.();
+    activeCaptureTimers.set(threadId, timer);
+  }
+
+  async function runActiveCapture(threadId: string): Promise<void> {
+    const location = locationCache.get(threadId);
+    const cached = readCache.get(threadId);
     if (location !== undefined && !location.unavailable && cached?.localStamp !== undefined) {
       try {
         const stamp = await statLocalStamp(location.storageRootPath);
         if (sameLocalStamp(cached.localStamp, stamp)) return;
-        setBounded(lastActivePublish, thread.id, Date.now());
-        await captureAndPublish(thread.id);
+        setBounded(lastActivePublish, threadId, Date.now());
+        await captureAndPublish(threadId);
         return;
       } catch {
         // Fall through to throttled capture if stat fails.
       }
     }
-    if (inFlightReads.has(thread.id)) return;
     const now = Date.now();
-    const last = lastActivePublish.get(thread.id) ?? 0;
-    if (now - last < ACTIVE_PUBLISH_THROTTLE_MS) return;
-    setBounded(lastActivePublish, thread.id, now);
-    await captureAndPublish(thread.id);
+    const last = lastActivePublish.get(threadId);
+    const remainingMs = last === undefined ? 0 : ACTIVE_PUBLISH_THROTTLE_MS - (now - last);
+    if (inFlightReads.has(threadId) || remainingMs > 0) {
+      scheduleTrailingCapture(
+        threadId,
+        Math.max(remainingMs, inFlightReads.has(threadId) ? IN_FLIGHT_RETRY_MS : 1),
+      );
+      return;
+    }
+    setBounded(lastActivePublish, threadId, now);
+    await captureAndPublish(threadId);
+  }
+
+  bb.events.on("experimental_thread.events", async ({ thread }) => {
+    await runActiveCapture(thread.id);
   });
 
   bb.rpc.register(rpcContract, {

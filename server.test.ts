@@ -101,15 +101,18 @@ describe("stripRunningSection and extractFullSnapshot", () => {
     );
   });
 
-  it("captures Running-only documents by falling back to full normalized HTML", () => {
+  it("hashes Running-only documents to a constant hash so progress updates do not create extra history rows", () => {
     const run1 = "<style>p { margin: 0; }</style>\n<h2>Running</h2>\n<p>Step 1</p>";
     const run2 = "<style>p { margin: 0; }</style>\n<h2>Running</h2>\n<p>Step 2</p>";
+    const run3 = "<h2>Running</h2>\n<p>Step 3</p>";
 
     const s1 = extractFullSnapshot(run1, []);
     const s2 = extractFullSnapshot(run2, []);
+    const s3 = extractFullSnapshot(run3, []);
 
-    assert.ok(s1 && s2);
-    assert.notEqual(s1.snapshotHash, s2.snapshotHash);
+    assert.ok(s1 && s2 && s3);
+    assert.equal(s1.snapshotHash, s2.snapshotHash);
+    assert.equal(s2.snapshotHash, s3.snapshotHash);
     assert.equal(s1.fullHtml, run1);
     assert.equal(s1.answerHtml, "");
     assert.equal(s1.legacyAnswerHash, null);
@@ -380,6 +383,57 @@ describe("createHistoryStore state transitions", () => {
 
     db.close();
   });
+
+  it("keeps consecutive Running-only updates in one row before the first Answer and skips Running-only updates after Done removes the last For you topic", () => {
+    const db = createMigratedDb();
+    const store = createHistoryStore(db);
+    const threadId = "thr_running_only";
+
+    const run1 = "<h2>Running</h2>\n<p>Step 1</p>";
+    const run2 = "<h2>Running</h2>\n<p>Step 2</p>";
+    const run3 = "<style>.x{color:red}</style>\n<h2>Running</h2>\n<p>Step 3</p>";
+    const ans1 = "<h2>Answer</h2>\n<p>First answer</p>\n<hr>\n<h2>Running</h2>\n<p>Step 3</p>";
+    const ans2 = "<h2>Answer</h2>\n<p>Second answer</p>";
+
+    const id1 = store.recordSnapshot(threadId, run1, [], 1000);
+    assert.ok(id1 !== null);
+    assert.equal(store.recordSnapshot(threadId, run2, [], 1100), null);
+    assert.equal(store.recordSnapshot(threadId, run3, [], 1200), null);
+    assert.equal(store.getSummary(threadId).historyCount, 1);
+    assert.equal(store.list(threadId, 10, null).entries[0]!.html, run3);
+
+    // First real Answer replaces the open Running-only placeholder row; subsequent Answer inserts a second row.
+    assert.equal(store.recordSnapshot(threadId, ans1, [], 1300), null);
+    assert.equal(store.getSummary(threadId).historyCount, 1);
+    assert.equal(store.list(threadId, 10, null).entries[0]!.html, ans1);
+
+    const id2 = store.recordSnapshot(threadId, ans2, [], 1400);
+    assert.ok(id2 !== null && id2 > id1);
+    assert.equal(store.getSummary(threadId).historyCount, 2);
+
+    // Post-finalization Running-only updates on a Running-only turn also stay at 1 row.
+    const thread2 = "thr_running_final";
+    const f1 = store.recordSnapshot(thread2, run1, [], 1000);
+    assert.ok(f1 !== null);
+    assert.equal(store.recordSnapshot(thread2, run2, [], 1100), null);
+    store.finalize(thread2);
+    assert.equal(store.recordSnapshot(thread2, run3, [], 1200), null);
+    assert.equal(store.getSummary(thread2).historyCount, 1);
+
+    // Done removing the last For you topic leaving only Running does not create phantom rows on Running edits.
+    const thread3 = "thr_done_leaves_running";
+    const preDone = "<h2>For you</h2>\n<h3>Only topic</h3>\n<p>Body</p>\n<hr>\n<h2>Running</h2>\n<p>Worker 1</p>";
+    const postDone = "<h2>Running</h2>\n<p>Worker 1</p>";
+    const postDoneRunning2 = "<h2>Running</h2>\n<p>Worker 2</p>";
+    assert.ok(store.recordSnapshot(thread3, preDone, [], 1000) !== null);
+    store.finalize(thread3);
+    store.recordDoneBaseline(thread3, preDone, [], 1000, postDone);
+    assert.equal(store.recordSnapshot(thread3, postDone, ["Only topic"], 1100), null);
+    assert.equal(store.recordSnapshot(thread3, postDoneRunning2, ["Only topic"], 1200), null);
+    assert.equal(store.getSummary(thread3).historyCount, 1);
+
+    db.close();
+  });
 });
 
 type TestRpcHandlers = {
@@ -398,6 +452,7 @@ async function createPluginHarness(options: {
   threadId: string;
   storageRootPath?: string;
   localHost?: boolean;
+  onBeforeRead?: (filePath: string) => Promise<void>;
   onAfterRead?: (filePath: string) => void;
   onBeforeWrite?: (filePath: string) => Promise<void>;
 }) {
@@ -467,6 +522,9 @@ async function createPluginHarness(options: {
       },
       files: {
         read: async ({ path: filePath }: { path: string }) => {
+          if (options.onBeforeRead) {
+            await options.onBeforeRead(filePath);
+          }
           const entry = files.get(filePath);
           if (!entry) {
             const err = new Error("Not found") as Error & { status: number };
@@ -540,6 +598,12 @@ async function createPluginHarness(options: {
     );
   }
 
+  function emitDeleted(): void {
+    for (const fn of eventHandlers.get("thread.deleted") ?? []) {
+      fn({ thread: { id: threadId } });
+    }
+  }
+
   return {
     db,
     files,
@@ -549,6 +613,7 @@ async function createPluginHarness(options: {
     emitIdle,
     nextPublish,
     emitActive,
+    emitDeleted,
     emitThreadEvents,
   };
 }
@@ -916,27 +981,116 @@ describe("mid-turn background capture via experimental_thread.events", () => {
     }
   });
 
-  it("captures mid-turn remote snapshots via experimental_thread.events with no read RPC open", async () => {
+  it("captures throttled and in-flight-skipped remote revisions via trailing timer and cancels timers on eviction", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_700_000_000_000 });
     const threadId = "thr_bg_remote";
-    const h = await createPluginHarness({ threadId });
+    let readCount = 0;
 
-    const rev1 = "<h2>Answer</h2>\n<p>Intermediate remote answer</p>";
-    const rev2 = "<h2>Answer</h2>\n<p>Final remote answer</p>";
+    const h = await createPluginHarness({
+      threadId,
+      onAfterRead: (filePath) => {
+        if (filePath.endsWith("/answer.html")) readCount++;
+      },
+    });
+
+    const rev0 = "<h2>Answer</h2>\n<p>Remote v0</p>";
+    const rev1 = "<h2>Answer</h2>\n<p>Remote v1 (written during throttle window)</p>";
+    const rev2 = "<h2>Answer</h2>\n<p>Remote v2 (written at 20s)</p>";
 
     h.emitActive();
-    h.files.set(h.htmlPath, { content: rev1, modifiedAtMs: 1000 });
+    h.files.set(h.htmlPath, { content: rev0, modifiedAtMs: 1000 });
     await h.emitThreadEvents();
+    assert.equal((await h.rpc.history({ threadId, limit: 10 })).entries.length, 1);
 
-    // Agent overwrites answer.html before turn ends; rev1 must already be saved in SQLite.
-    h.files.set(h.htmlPath, { content: rev2, modifiedAtMs: 2000 });
+    // At t=1s, agent writes rev1 and an event arrives inside the 2.5s throttle window -> schedules trailing capture.
+    t.mock.timers.tick(1000);
+    h.files.set(h.htmlPath, { content: rev1, modifiedAtMs: 2000 });
+    await h.emitThreadEvents();
+    assert.equal((await h.rpc.history({ threadId, limit: 10 })).entries.length, 1);
+
+    // Trailing timer fires at t=2.5s and captures rev1 without any further events or rpc.read calls.
+    const trailingPublish = h.nextPublish();
+    t.mock.timers.tick(1500);
+    await trailingPublish;
+    const afterTrailing = await h.rpc.history({ threadId, limit: 10 });
+    assert.equal(afterTrailing.entries.length, 2);
+    assert.equal(afterTrailing.entries[0]!.html, rev1);
+    assert.equal(afterTrailing.entries[1]!.html, rev0);
+
+    // At t=20s, agent writes rev2 and emits an event; all three revisions are preserved.
+    t.mock.timers.tick(17_500);
+    h.files.set(h.htmlPath, { content: rev2, modifiedAtMs: 21_000 });
+    await h.emitThreadEvents();
     await h.emitIdle();
 
     const historyList = await h.rpc.history({ threadId, limit: 10 });
-    assert.equal(historyList.entries.length, 2);
+    assert.equal(historyList.entries.length, 3);
     assert.equal(historyList.entries[0]!.html, rev2);
     assert.equal(historyList.entries[1]!.html, rev1);
+    assert.equal(historyList.entries[2]!.html, rev0);
+
+    // Eviction cancels a pending trailing timer so no delayed read runs after thread.deleted.
+    h.emitActive();
+    h.files.set(h.htmlPath, { content: rev2, modifiedAtMs: 22_000 });
+    t.mock.timers.tick(3000);
+    await h.emitThreadEvents();
+    const readsBeforeDelete = readCount;
+    t.mock.timers.tick(500);
+    await h.emitThreadEvents();
+    h.emitDeleted();
+    t.mock.timers.tick(5000);
+    assert.equal(readCount, readsBeforeDelete);
 
     h.db.close();
+
+    // Event skipped while an rpc.read is in flight schedules a trailing capture that runs after the read finishes.
+    const inFlightThread = "thr_bg_inflight";
+    let pauseRead = true;
+    let notifyReadPaused: (() => void) | null = null;
+    const readPaused = new Promise<void>((resolve) => {
+      notifyReadPaused = resolve;
+    });
+    let releaseRead: (() => void) | null = null;
+    const readGate = new Promise<void>((resolve) => {
+      releaseRead = resolve;
+    });
+
+    const h2 = await createPluginHarness({
+      threadId: inFlightThread,
+      onBeforeRead: async (filePath) => {
+        if (pauseRead && filePath.endsWith("/answer.html")) {
+          pauseRead = false;
+          notifyReadPaused?.();
+          await readGate;
+        }
+      },
+    });
+
+    const inFlightV1 = "<h2>Answer</h2>\n<p>In-flight v1</p>";
+    const inFlightV2 = "<h2>Answer</h2>\n<p>In-flight v2</p>";
+    h2.files.set(h2.htmlPath, { content: inFlightV1, modifiedAtMs: 1000 });
+
+    const pendingRead = h2.rpc.read({ threadId: inFlightThread, knownVersion: null });
+    await readPaused;
+
+    // While rpc.read is in flight, an active-turn event arrives -> schedules trailing retry.
+    await h2.emitThreadEvents();
+
+    // Release rpc.read (captures v1), then agent writes v2 before the 50ms trailing retry fires.
+    releaseRead!();
+    await pendingRead;
+    h2.files.set(h2.htmlPath, { content: inFlightV2, modifiedAtMs: 2000 });
+
+    const retryPublish = h2.nextPublish();
+    t.mock.timers.tick(50);
+    await retryPublish;
+
+    const inFlightHistory = await h2.rpc.history({ threadId: inFlightThread, limit: 10 });
+    assert.equal(inFlightHistory.entries.length, 2);
+    assert.equal(inFlightHistory.entries[0]!.html, inFlightV2);
+    assert.equal(inFlightHistory.entries[1]!.html, inFlightV1);
+
+    h2.db.close();
   });
 });
 
