@@ -4,10 +4,16 @@ import os from "node:os";
 import path from "node:path";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import {
+  ARTIFACT_DONE_PREFIX,
+  artifactDoneKey,
+  normalizeArtifactHref,
+  normalizeDoneEntry,
+} from "./sections.ts";
 
 /** Answer files, relative to the thread's storage folder. */
 const ANSWER_FILES = { markdown: "answer.md", html: "answer.html" } as const;
-/** JSON array of the "For you" topic headings that Ryan marked as done. */
+/** JSON array of dismissed "For you" topic headings and "artifact:<href>" keys. */
 const DONE_FILE = "answer-done.json";
 const MAX_BYTES = 5 * 1024 * 1024;
 export const MAX_HISTORY_PER_THREAD = 999;
@@ -29,7 +35,7 @@ const answerSchema = z.discriminatedUnion("kind", [
       storageRootPath: z.string(),
       // The thread's machine, for links to absolute file paths.
       hostId: z.string(),
-      // Headings of "For you" topics to hide.
+      // Dismissed "For you" topic headings and "artifact:<href>" keys to hide.
       done: z.array(z.string()),
       historyCount: z.number().int().nonnegative(),
       latestHistoryId: z.number().int().positive().nullable(),
@@ -87,6 +93,15 @@ export const rpcContract = defineRpcContract({
       .strict(),
     output: z.object({}).strict(),
   },
+  dismissArtifact: {
+    input: z
+      .object({
+        threadId: z.string().min(1).max(200),
+        key: z.string().min(1).max(2000),
+      })
+      .strict(),
+    output: z.object({}).strict(),
+  },
 });
 
 /** Trimmed text with runs of whitespace collapsed; the identity of a topic heading. */
@@ -94,19 +109,40 @@ export function headingKey(text: string): string {
   return text.replace(/\s+/g, " ").trim();
 }
 
-const ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " " };
+const ENTITIES: Record<string, string> = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  nbsp: " ",
+  mdash: "—",
+  ndash: "–",
+  rarr: "→",
+  larr: "←",
+  times: "×",
+  hellip: "…",
+  ldquo: "“",
+  rdquo: "”",
+  lsquo: "‘",
+  rsquo: "’",
+  middot: "·",
+};
+
+function decodeHtmlEntities(text: string): string {
+  return text.replace(/&(#x[0-9a-f]+|#[0-9]+|[a-z]+);/gi, (match, entity: string) => {
+    if (entity[0] === "#") {
+      const code =
+        entity[1] === "x" || entity[1] === "X" ? parseInt(entity.slice(2), 16) : parseInt(entity.slice(1), 10);
+      if (!Number.isInteger(code) || code < 0 || code > 0x10ffff) return match;
+      return String.fromCodePoint(code);
+    }
+    return ENTITIES[entity.toLowerCase()] ?? match;
+  });
+}
 
 function htmlText(html: string): string {
-  return html
-    .replace(/<[^>]*>/g, "")
-    .replace(/&(#x[0-9a-f]+|#[0-9]+|[a-z]+);/gi, (match, entity: string) => {
-      if (entity[0] === "#") {
-        const code = entity[1] === "x" || entity[1] === "X" ? parseInt(entity.slice(2), 16) : parseInt(entity.slice(1), 10);
-        if (!Number.isInteger(code) || code < 0 || code > 0x10ffff) return match;
-        return String.fromCodePoint(code);
-      }
-      return ENTITIES[entity.toLowerCase()] ?? match;
-    });
+  return decodeHtmlEntities(html.replace(/<[^>]*>/g, ""));
 }
 
 interface Marker {
@@ -253,7 +289,7 @@ export function extractFullSnapshot(content: string, done: readonly string[]): E
   const normalized = hashSource.replace(/\r\n?/g, "\n").trim();
   const snapshotHash = createHash("sha256").update(normalized, "utf8").digest("hex");
   const legacyAnswer = extractAnswerSection(content);
-  const normalizedDone = done.map(headingKey);
+  const normalizedDone = done.map(normalizeDoneEntry).filter((item) => item !== "");
   return {
     snapshotHash,
     fullHtml: content,
@@ -333,18 +369,254 @@ function removeTopic(content: string, heading: string): string | null {
   return content.slice(0, start) + content.slice(end);
 }
 
+interface ListSpan {
+  start: number;
+  end: number;
+}
+
+interface LiSpan {
+  start: number;
+  end: number;
+  innerStart: number;
+  innerEnd: number;
+  listIndex: number;
+}
+
+function findArtifactListItems(
+  masked: string,
+  bodyStart: number,
+  bodyEnd: number,
+): { lists: ListSpan[]; items: LiSpan[] } {
+  const lists: ListSpan[] = [];
+  const items: LiSpan[] = [];
+  const tagRe = /<(\/?)(ul|ol|li)\b(?:"[^"]*"|'[^']*'|[^'">])*>/gi;
+  tagRe.lastIndex = bodyStart;
+
+  let listDepth = 0;
+  let currentListIndex = -1;
+  let liDepth = 0;
+  let openLi: { start: number; innerStart: number; listIndex: number } | null = null;
+
+  let match: RegExpExecArray | null;
+  while ((match = tagRe.exec(masked)) !== null) {
+    if (match.index >= bodyEnd) break;
+    const isClose = match[1] === "/";
+    const tag = match[2]!.toLowerCase();
+    const tagStart = match.index;
+    const tagEnd = tagStart + match[0].length;
+
+    if (tag === "ul" || tag === "ol") {
+      if (!isClose) {
+        if (listDepth === 0) {
+          currentListIndex = lists.length;
+          lists.push({ start: tagStart, end: bodyEnd });
+        }
+        listDepth++;
+      } else if (listDepth > 0) {
+        if (listDepth === 1 && openLi !== null) {
+          items.push({
+            start: openLi.start,
+            end: tagStart,
+            innerStart: openLi.innerStart,
+            innerEnd: tagStart,
+            listIndex: openLi.listIndex,
+          });
+          openLi = null;
+          liDepth = 0;
+        }
+        listDepth--;
+        if (listDepth === 0 && currentListIndex >= 0) {
+          lists[currentListIndex]!.end = tagEnd;
+          currentListIndex = -1;
+        }
+      }
+    } else if (tag === "li" && listDepth >= 1) {
+      if (!isClose) {
+        if (listDepth === 1) {
+          if (openLi !== null) {
+            items.push({
+              start: openLi.start,
+              end: tagStart,
+              innerStart: openLi.innerStart,
+              innerEnd: tagStart,
+              listIndex: openLi.listIndex,
+            });
+          }
+          openLi = { start: tagStart, innerStart: tagEnd, listIndex: currentListIndex };
+          liDepth = 1;
+        } else {
+          liDepth++;
+        }
+      } else if (liDepth > 0) {
+        if (listDepth === 1 && liDepth === 1 && openLi !== null) {
+          items.push({
+            start: openLi.start,
+            end: tagEnd,
+            innerStart: openLi.innerStart,
+            innerEnd: tagStart,
+            listIndex: openLi.listIndex,
+          });
+          openLi = null;
+        }
+        liDepth--;
+      }
+    }
+  }
+
+  if (openLi !== null) {
+    items.push({
+      start: openLi.start,
+      end: bodyEnd,
+      innerStart: openLi.innerStart,
+      innerEnd: bodyEnd,
+      listIndex: openLi.listIndex,
+    });
+  }
+
+  return { lists, items };
+}
+
+function extractFirstAnchorHref(content: string, masked: string, start: number, end: number): string | null {
+  const anchorRe = /<a\b((?:"[^"]*"|'[^']*'|[^'">])*)>/gi;
+  const maskedSlice = masked.slice(start, end);
+  for (const match of maskedSlice.matchAll(anchorRe)) {
+    const rawAttrs = content.slice(start + match.index + 2, start + match.index + match[0].length - 1);
+    const hrefMatch = /(?:^|\s)href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i.exec(rawAttrs);
+    if (!hrefMatch) continue;
+    const rawHref = hrefMatch[1] ?? hrefMatch[2] ?? hrefMatch[3] ?? "";
+    const decodedHref = decodeHtmlEntities(rawHref);
+    if (/^\s*javascript:/i.test(decodedHref)) continue;
+    const normalized = normalizeArtifactHref(decodedHref);
+    if (normalized !== "") return normalized;
+  }
+  return null;
+}
+
+function extractArtifactKeyFromLi(content: string, masked: string, start: number, end: number): string {
+  const href = extractFirstAnchorHref(content, masked, start, end);
+  if (href !== null) return artifactDoneKey(href);
+  return artifactDoneKey(null, htmlText(masked.slice(start, end)));
+}
+
+function expandLineSpan(content: string, start: number, end: number): { start: number; end: number } {
+  let lineStart = start;
+  while (lineStart > 0 && (content[lineStart - 1] === " " || content[lineStart - 1] === "\t")) {
+    lineStart--;
+  }
+  const atLineStart = lineStart === 0 || content[lineStart - 1] === "\n" || content[lineStart - 1] === "\r";
+  let lineEnd = end;
+  while (lineEnd < content.length && (content[lineEnd] === " " || content[lineEnd] === "\t")) {
+    lineEnd++;
+  }
+  const hasNewlineAfter = content[lineEnd] === "\n" || content[lineEnd] === "\r";
+  if (atLineStart && hasNewlineAfter) {
+    const nlLen = content[lineEnd] === "\r" && content[lineEnd + 1] === "\n" ? 2 : 1;
+    return { start: lineStart, end: lineEnd + nlLen };
+  }
+  return { start, end };
+}
+
+/**
+ * Removes matching <li> item(s) inside <h2>Artifacts</h2> whose key equals `key` ("artifact:<normalizedHref>",
+ * falling back to normalized <li> text when no <a> is present). When no <li> remains in <h2>Artifacts</h2>,
+ * removes the whole section and its adjacent section-divider <hr>. Returns null when no item matches.
+ */
+export function removeArtifact(content: string, key: string): string | null {
+  const trimmed = key.trim();
+  const targetKey = trimmed.startsWith(ARTIFACT_DONE_PREFIX)
+    ? normalizeDoneEntry(trimmed)
+    : artifactDoneKey(trimmed);
+  if (!targetKey.startsWith(ARTIFACT_DONE_PREFIX) || targetKey === ARTIFACT_DONE_PREFIX) return null;
+
+  const masked = maskNonRendered(content);
+  const markers = findMarkers(masked, content.length);
+  const onlyGap = (a: Marker, b: Marker): boolean => masked.slice(a.end, b.start).trim() === "";
+
+  const artifactsIdx = markers.findIndex(
+    (marker) => marker.tag === "h2" && marker.text.toLowerCase() === "artifacts",
+  );
+  if (artifactsIdx < 0) return null;
+
+  let sectionEnd = artifactsIdx + 1;
+  while (markers[sectionEnd]!.tag !== "h2" && markers[sectionEnd]!.tag !== "end") sectionEnd++;
+
+  const hasNextH2 = markers[sectionEnd]!.tag === "h2";
+  const beforeEnd = sectionEnd - 1 > artifactsIdx ? markers[sectionEnd - 1]! : null;
+  const trailingRule =
+    hasNextH2 && beforeEnd?.tag === "hr" && onlyGap(beforeEnd, markers[sectionEnd]!) ? beforeEnd : null;
+
+  const bodyStart = markers[artifactsIdx]!.end;
+  const bodyEnd = (trailingRule ?? markers[sectionEnd]!).start;
+  const { lists, items } = findArtifactListItems(masked, bodyStart, bodyEnd);
+  if (items.length === 0) return null;
+
+  const matching = items.filter(
+    (item) => extractArtifactKeyFromLi(content, masked, item.innerStart, item.innerEnd) === targetKey,
+  );
+  if (matching.length === 0) return null;
+
+  if (matching.length === items.length) {
+    let start = markers[artifactsIdx]!.start;
+    const end = markers[sectionEnd]!.start;
+    if (!hasNextH2) {
+      const before = markers[artifactsIdx - 1];
+      if (before?.tag === "hr" && onlyGap(before, markers[artifactsIdx]!)) {
+        start = before.start;
+        while (start > 0 && /\s/.test(content[start - 1]!)) start--;
+      }
+    }
+    return content.slice(0, start) + content.slice(end);
+  }
+
+  const totalByList = new Map<number, number>();
+  const matchedByList = new Map<number, number>();
+  for (const item of items) totalByList.set(item.listIndex, (totalByList.get(item.listIndex) ?? 0) + 1);
+  for (const item of matching) matchedByList.set(item.listIndex, (matchedByList.get(item.listIndex) ?? 0) + 1);
+
+  const spans: Array<{ start: number; end: number }> = [];
+  const removedLists = new Set<number>();
+  for (const [listIndex, matchedCount] of matchedByList) {
+    if (matchedCount === totalByList.get(listIndex)) {
+      removedLists.add(listIndex);
+      const list = lists[listIndex]!;
+      spans.push(expandLineSpan(content, list.start, list.end));
+    }
+  }
+  for (const item of matching) {
+    if (removedLists.has(item.listIndex)) continue;
+    spans.push(expandLineSpan(content, item.start, item.end));
+  }
+
+  spans.sort((a, b) => b.start - a.start);
+  let next = content;
+  for (const span of spans) {
+    next = next.slice(0, span.start) + next.slice(span.end);
+  }
+  return next;
+}
+
 type AnswerKind = keyof typeof ANSWER_FILES;
 type ReadFile = Awaited<ReturnType<BbPluginApi["sdk"]["files"]["read"]>>;
 
-/** The headings in answer-done.json; an unreadable file counts as an empty list. */
-function doneList(file: ReadFile | null): string[] {
-  if (file === null || file.contentEncoding !== "utf8") return [];
+function parseDoneList(content: string | null): string[] {
+  if (content === null) return [];
   try {
-    const value: unknown = JSON.parse(file.content);
-    return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string").map(headingKey) : [];
+    const value: unknown = JSON.parse(content);
+    return Array.isArray(value)
+      ? value
+          .filter((item): item is string => typeof item === "string")
+          .map(normalizeDoneEntry)
+          .filter((item) => item !== "")
+      : [];
   } catch {
     return [];
   }
+}
+
+/** The entries in answer-done.json; an unreadable file counts as an empty list. */
+function doneList(file: ReadFile | null): string[] {
+  if (file === null || file.contentEncoding !== "utf8") return [];
+  return parseDoneList(file.content);
 }
 
 function httpStatus(error: unknown): number | null {
@@ -414,15 +686,7 @@ interface HistoryEntryRow {
 }
 
 function parseDoneJson(doneJson: string | null): string[] {
-  if (doneJson === null) return [];
-  try {
-    const value: unknown = JSON.parse(doneJson);
-    return Array.isArray(value)
-      ? value.filter((item): item is string => typeof item === "string").map(headingKey)
-      : [];
-  } catch {
-    return [];
-  }
+  return parseDoneList(doneJson);
 }
 
 export function createHistoryStore(db: HistoryDatabase) {
@@ -791,13 +1055,7 @@ async function readLocalFile(filePath: string, info: FileStatKey): Promise<{
 }
 
 function doneListFromContent(content: string | null): string[] {
-  if (content === null) return [];
-  try {
-    const value: unknown = JSON.parse(content);
-    return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string").map(headingKey) : [];
-  } catch {
-    return [];
-  }
+  return parseDoneList(content);
 }
 
 export default async function plugin(bb: BbPluginApi) {
@@ -1282,6 +1540,46 @@ export default async function plugin(bb: BbPluginApi) {
     await runActiveCapture(thread.id);
   });
 
+  async function applyDismissal(
+    threadId: string,
+    doneEntry: string,
+    removeFromHtml: (content: string) => string | null,
+  ): Promise<void> {
+    const { storageRootPath, hostId } = await bb.sdk.threads.storageLocation({ threadId });
+    const insertedId = await withHistoryLock(threadId, async () => {
+      const preDoneFile = await readIfPresent(storageRootPath, hostId, DONE_FILE);
+      const preDone = doneList(preDoneFile);
+      const htmlResult = await updateFile(storageRootPath, hostId, ANSWER_FILES.html, (file) =>
+        file === null || file.contentEncoding !== "utf8" ? null : removeFromHtml(file.content),
+      );
+      if (!htmlResult.wrote || htmlResult.before === null || htmlResult.after === null) {
+        return null;
+      }
+      invalidateRead(threadId);
+      try {
+        return historyStore.recordDoneBaseline(
+          threadId,
+          htmlResult.before.content,
+          preDone,
+          htmlResult.before.modifiedAtMs ?? null,
+          htmlResult.after,
+        );
+      } catch {
+        // History capture must never break marking an item as done or dismissed.
+        return null;
+      }
+    });
+    if (insertedId !== null) {
+      void backfillPromptPreview(threadId, insertedId);
+    }
+    await updateFile(storageRootPath, hostId, DONE_FILE, (file) => {
+      const done = doneList(file);
+      return done.includes(doneEntry) ? null : `${JSON.stringify([...done, doneEntry], null, 2)}\n`;
+    });
+    invalidateRead(threadId);
+    publishChanged(threadId);
+  }
+
   bb.rpc.register(rpcContract, {
     read: async ({ threadId, knownVersion }): Promise<Answer> => {
       const snapshot = await loadSnapshot(threadId);
@@ -1314,39 +1612,19 @@ export default async function plugin(bb: BbPluginApi) {
     },
     markDone: async ({ threadId, heading }) => {
       const key = headingKey(heading);
-      const { storageRootPath, hostId } = await bb.sdk.threads.storageLocation({ threadId });
-      const insertedId = await withHistoryLock(threadId, async () => {
-        const preDoneFile = await readIfPresent(storageRootPath, hostId, DONE_FILE);
-        const preDone = doneList(preDoneFile);
-        const htmlResult = await updateFile(storageRootPath, hostId, ANSWER_FILES.html, (file) =>
-          file === null || file.contentEncoding !== "utf8" ? null : removeTopic(file.content, key),
-        );
-        if (!htmlResult.wrote || htmlResult.before === null || htmlResult.after === null) {
-          return null;
-        }
-        invalidateRead(threadId);
-        try {
-          return historyStore.recordDoneBaseline(
-            threadId,
-            htmlResult.before.content,
-            preDone,
-            htmlResult.before.modifiedAtMs ?? null,
-            htmlResult.after,
-          );
-        } catch {
-          // History capture must never break marking a topic as done.
-          return null;
-        }
-      });
-      if (insertedId !== null) {
-        void backfillPromptPreview(threadId, insertedId);
+      if (key === "") return {};
+      await applyDismissal(threadId, key, (content) => removeTopic(content, key));
+      return {};
+    },
+    dismissArtifact: async ({ threadId, key }) => {
+      const trimmed = key.trim();
+      const normalized = trimmed.startsWith(ARTIFACT_DONE_PREFIX)
+        ? normalizeDoneEntry(trimmed)
+        : artifactDoneKey(trimmed);
+      if (!normalized.startsWith(ARTIFACT_DONE_PREFIX) || normalized === ARTIFACT_DONE_PREFIX) {
+        return {};
       }
-      await updateFile(storageRootPath, hostId, DONE_FILE, (file) => {
-        const done = doneList(file);
-        return done.includes(key) ? null : `${JSON.stringify([...done, key], null, 2)}\n`;
-      });
-      invalidateRead(threadId);
-      publishChanged(threadId);
+      await applyDismissal(threadId, normalized, (content) => removeArtifact(content, normalized));
       return {};
     },
   });

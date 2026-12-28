@@ -174,64 +174,147 @@ function useAnswer(threadId: string): State {
   return state;
 }
 
+interface PendingDismiss {
+  threadId: string;
+  kind: "topic" | "artifact";
+  key: string;
+  label: string;
+}
+
+function dismissTimerKey(threadId: string, key: string): string {
+  return `${threadId}\0${key}`;
+}
+
 /**
- * "For you" topics that Ryan marked as done. A topic hides at once; after UNDO_MS the server removes it
- * from the file and adds it to the done list. A topic stays hidden while it is pending or in the done list.
+ * Dismissed "For you" topics and "Artifacts" rows. An item hides at once; after UNDO_MS the server
+ * removes it from answer.html and records it in answer-done.json. Items stay hidden while pending or persisted.
  */
-function useDoneTopics(threadId: string, version: string | null, done: readonly string[]) {
+function useDoneItems(threadId: string, version: string | null, done: readonly string[]) {
   const rpc = useRpc<typeof rpcContract>();
   const timers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
-  const [pending, setPending] = useState<string[]>([]);
-  const [removed, setRemoved] = useState<string[]>([]);
-  const [error, setError] = useState<string | null>(null);
+  const [pending, setPending] = useState<PendingDismiss[]>([]);
+  const [removed, setRemoved] = useState<Array<{ threadId: string; key: string; version: string | null }>>([]);
+  const [error, setError] = useState<{ threadId: string; message: string } | null>(null);
+  const versionByThreadRef = useRef(new Map<string, string | null>());
+  versionByThreadRef.current.set(threadId, version);
 
-  // After a change, the server's done list includes the removed topics.
-  useEffect(() => setRemoved([]), [version]);
+  // Drop optimistic removed entries once the thread's answer version advances past when they were committed.
+  useEffect(() => {
+    setRemoved((list) => list.filter((item) => item.threadId !== threadId || item.version === version));
+  }, [threadId, version]);
 
-  const markDone = useCallback(
-    (heading: string) => {
-      if (timers.current.has(heading)) return;
-      setError(null);
-      setPending((list) => [...list, heading]);
+  const scheduleDismiss = useCallback(
+    (kind: "topic" | "artifact", key: string, label: string) => {
+      const targetThread = threadId;
+      const timerId = dismissTimerKey(targetThread, key);
+      if (timers.current.has(timerId)) return;
+      setError((prev) => (prev?.threadId === targetThread ? null : prev));
+      setPending((list) => [...list, { threadId: targetThread, kind, key, label }]);
       timers.current.set(
-        heading,
+        timerId,
         setTimeout(async () => {
-          timers.current.delete(heading);
+          timers.current.delete(timerId);
+          const versionBeforeCommit = versionByThreadRef.current.get(targetThread) ?? null;
           try {
-            await rpc.call("markDone", { threadId, heading });
-            setRemoved((list) => [...list, heading]);
+            if (kind === "artifact") {
+              await rpc.call("dismissArtifact", { threadId: targetThread, key });
+            } else {
+              await rpc.call("markDone", { threadId: targetThread, heading: key });
+            }
+            setRemoved((list) => [...list, { threadId: targetThread, key, version: versionBeforeCommit }]);
           } catch (cause) {
-            setError(`Cannot mark "${heading}" as done: ${cause instanceof Error ? cause.message : String(cause)}`);
+            const detail = cause instanceof Error ? cause.message : String(cause);
+            setError({
+              threadId: targetThread,
+              message:
+                kind === "artifact"
+                  ? `Cannot dismiss "${label}": ${detail}`
+                  : `Cannot mark "${label}" as done: ${detail}`,
+            });
           }
-          setPending((list) => list.filter((item) => item !== heading));
+          setPending((list) =>
+            list.filter((item) => !(item.threadId === targetThread && item.key === key)),
+          );
         }, UNDO_MS),
       );
     },
     [rpc, threadId],
   );
 
-  const undo = useCallback((heading: string) => {
-    clearTimeout(timers.current.get(heading));
-    timers.current.delete(heading);
-    setPending((list) => list.filter((item) => item !== heading));
-  }, []);
+  const markDone = useCallback(
+    (heading: string) => {
+      scheduleDismiss("topic", heading, heading);
+    },
+    [scheduleDismiss],
+  );
 
-  const hidden = useMemo(() => new Set([...done, ...pending, ...removed]), [done, pending, removed]);
-  return { pending, hidden, error, markDone, undo };
+  const dismissArtifact = useCallback(
+    (key: string, label: string) => {
+      scheduleDismiss("artifact", key, label);
+    },
+    [scheduleDismiss],
+  );
+
+  const undo = useCallback(
+    (key: string) => {
+      const timerId = dismissTimerKey(threadId, key);
+      clearTimeout(timers.current.get(timerId));
+      timers.current.delete(timerId);
+      setPending((list) =>
+        list.filter((item) => !(item.threadId === threadId && item.key === key)),
+      );
+    },
+    [threadId],
+  );
+
+  const visiblePending = useMemo(
+    () => pending.filter((item) => item.threadId === threadId),
+    [pending, threadId],
+  );
+  const visibleError = error?.threadId === threadId ? error.message : null;
+  const hidden = useMemo(
+    () =>
+      new Set([
+        ...done,
+        ...visiblePending.map((item) => item.key),
+        ...removed.filter((item) => item.threadId === threadId).map((item) => item.key),
+      ]),
+    [done, visiblePending, removed, threadId],
+  );
+  return {
+    pending: visiblePending,
+    hidden,
+    error: visibleError,
+    markDone,
+    dismissArtifact,
+    undo,
+  };
 }
 
-function UndoBar({ pending, error, undo }: { pending: string[]; error: string | null; undo: (heading: string) => void }) {
+function UndoBar({
+  pending,
+  error,
+  undo,
+}: {
+  pending: readonly PendingDismiss[];
+  error: string | null;
+  undo: (key: string) => void;
+}) {
   if (pending.length === 0 && error === null) return null;
   return (
     <div className="flex flex-none flex-col gap-1 border-t border-border bg-muted px-4 py-2 text-sm">
       {error !== null && <p className="text-destructive">{error}</p>}
-      {pending.map((heading) => (
-        <div key={heading} className="flex items-center gap-3">
-          <span className="min-w-0 flex-1 truncate">Marked "{heading}" as done.</span>
+      {pending.map((item) => (
+        <div key={item.key} className="flex items-center gap-3">
+          <span className="min-w-0 flex-1 truncate">
+            {item.kind === "artifact"
+              ? `Dismissed "${item.label}".`
+              : `Marked "${item.label}" as done.`}
+          </span>
           <button
             type="button"
             className="flex-none rounded-md border border-border px-2 py-0.5 font-medium hover:bg-background"
-            onClick={() => undo(heading)}
+            onClick={() => undo(item.key)}
           >
             Undo
           </button>
@@ -626,7 +709,7 @@ function AnswerTab({ threadId }: { threadId: string }) {
   const state = useAnswer(threadId);
   const navigate = useBbNavigate();
   const shown = state.kind === "shown" ? state.answer : null;
-  const done = useDoneTopics(threadId, shown?.version ?? null, shown?.done ?? NO_DONE);
+  const done = useDoneItems(threadId, shown?.version ?? null, shown?.done ?? NO_DONE);
   const history = useAnswerHistory(
     threadId,
     shown?.kind === "html",
@@ -659,6 +742,7 @@ function AnswerTab({ threadId }: { threadId: string }) {
             hostId={answer.hostId}
             hiddenTopics={done.hidden}
             onDone={done.markDone}
+            onDismissArtifact={done.dismissArtifact}
             history={history}
           />
         </div>

@@ -12,6 +12,7 @@ import plugin, {
   createHistoryStore,
   extractAnswerSection,
   extractFullSnapshot,
+  removeArtifact,
   rpcContract,
   stripRunningSection,
   type Answer,
@@ -444,6 +445,7 @@ type TestRpcHandlers = {
     beforeId?: number | null;
   }) => Promise<{ entries: HistoryEntry[]; hasMore: boolean }>;
   markDone: (input: { threadId: string; heading: string }) => Promise<Record<string, never>>;
+  dismissArtifact: (input: { threadId: string; key: string }) => Promise<Record<string, never>>;
 };
 
 async function createPluginHarness(options: {
@@ -1194,6 +1196,237 @@ describe("history cap at 999", () => {
     assert.equal(listAt1000.hasMore, false);
     assert.equal(listAt1000.entries[0]!.html, "<h2>Answer</h2>\n<p>Turn 1000</p>");
     assert.equal(listAt1000.entries[998]!.html, "<h2>Answer</h2>\n<p>Turn 2</p>");
+
+    h.db.close();
+  });
+});
+
+describe("removeArtifact", () => {
+  it("removes matching <li> items in place, removes section+<hr> when last, and stays scoped to <h2>Artifacts</h2>", () => {
+    const withThree = [
+      "<h2>Answer</h2>",
+      '<p>See <a href="p1-prompt-diff.html">P1 Prompt Diff</a> for details.</p>',
+      "<hr>",
+      "<h2>For you</h2>",
+      "<h3>Review</h3>",
+      '<ul><li><a href="p1-prompt-diff.html">Same link in For you</a></li></ul>',
+      "<hr>",
+      "<h2>Artifacts</h2>",
+      "<ul>",
+      '  <li><a href="./p1-prompt-diff.html">P1 Prompt Diff</a></li>',
+      '  <li><a data-href="ignored.md" href="https://example.com/r?a=1&amp;b=2">Report</a></li>',
+      "  <li>Plain &mdash; fallback item</li>",
+      "</ul>",
+      "<hr>",
+      "<h2>Running</h2>",
+      "<ul><li>Job 1</li></ul>",
+    ].join("\n");
+
+    // 1. Removing by normalized href removes only the <li> inside <h2>Artifacts</h2>, leaving Answer/For you untouched.
+    const afterFirst = removeArtifact(withThree, "artifact:p1-prompt-diff.html");
+    assert.ok(afterFirst !== null);
+    assert.ok(afterFirst.includes('<p>See <a href="p1-prompt-diff.html">P1 Prompt Diff</a> for details.</p>'));
+    assert.ok(afterFirst.includes('<ul><li><a href="p1-prompt-diff.html">Same link in For you</a></li></ul>'));
+    assert.ok(!afterFirst.includes('href="./p1-prompt-diff.html"'));
+    assert.ok(afterFirst.includes("<h2>Artifacts</h2>"));
+
+    // 2. HTML entity decoding + ignoring data-href.
+    assert.equal(removeArtifact(afterFirst, "artifact:ignored.md"), null);
+    const afterSecond = removeArtifact(afterFirst, "artifact:https://example.com/r?a=1&b=2");
+    assert.ok(afterSecond !== null);
+    assert.ok(!afterSecond.includes("https://example.com/r"));
+    assert.ok(afterSecond.includes("Plain &mdash; fallback item"));
+
+    // 3. Removing the last remaining item (plain-text fallback) removes <h2>Artifacts</h2> and its trailing <hr>.
+    const afterThird = removeArtifact(afterSecond, "artifact:Plain — fallback item");
+    assert.ok(afterThird !== null);
+    assert.ok(!afterThird.includes("<h2>Artifacts</h2>"));
+    assert.equal(
+      afterThird,
+      [
+        "<h2>Answer</h2>",
+        '<p>See <a href="p1-prompt-diff.html">P1 Prompt Diff</a> for details.</p>',
+        "<hr>",
+        "<h2>For you</h2>",
+        "<h3>Review</h3>",
+        '<ul><li><a href="p1-prompt-diff.html">Same link in For you</a></li></ul>',
+        "<hr>",
+        "<h2>Running</h2>",
+        "<ul><li>Job 1</li></ul>",
+      ].join("\n"),
+    );
+
+    // 4. Removing the last artifact at EOF (no Running) removes the leading <hr> too.
+    const atEnd = [
+      "<h2>Answer</h2>",
+      "<p>Done</p>",
+      "<hr>",
+      "<h2>Artifacts</h2>",
+      '<ul><li><a href="file:///home/ryan/code/scratch/a.md">A</a></li></ul>',
+    ].join("\n");
+    assert.equal(
+      removeArtifact(atEnd, "artifact:/home/ryan/code/scratch/a.md"),
+      "<h2>Answer</h2>\n<p>Done</p>",
+    );
+
+    // 5. Handles unclosed HTML5 <li>, comments, duplicate entries, and returns null when absent.
+    const quirky = [
+      "<h2>Artifacts</h2>",
+      "<ul>",
+      '<!-- <li><a href="commented.md">Commented</a></li> -->',
+      '<li><a href="dup.md">Dup 1</a>',
+      '<li><a href="./dup.md">Dup 2</a>',
+      '<li><a href="keep.md">Keep</a>',
+      "</ul>",
+    ].join("\n");
+    assert.equal(removeArtifact(quirky, "artifact:commented.md"), null);
+    const afterDup = removeArtifact(quirky, "artifact:dup.md");
+    assert.ok(afterDup !== null);
+    assert.ok(!afterDup.includes("dup.md"));
+    assert.ok(afterDup.includes('href="keep.md"'));
+    assert.equal(removeArtifact("<h2>Answer</h2><p>No artifacts</p>", "artifact:a.md"), null);
+
+    // 6. Preserves internal whitespace in hrefs and keeps ./ plain-text fallbacks distinct.
+    const spacedAndPrefixed = [
+      "<h2>Artifacts</h2>",
+      "<ul>",
+      '  <li><a href="Report  A.md">Double space</a></li>',
+      '  <li><a href="Report A.md">Single space</a></li>',
+      "  <li>./helper.sh &mdash; fallback text</li>",
+      "</ul>",
+    ].join("\n");
+    const afterDoubleSpace = removeArtifact(spacedAndPrefixed, "artifact:Report  A.md");
+    assert.ok(afterDoubleSpace !== null);
+    assert.ok(!afterDoubleSpace.includes('href="Report  A.md"'));
+    assert.ok(afterDoubleSpace.includes('href="Report A.md"'));
+    const afterDotSlashText = removeArtifact(afterDoubleSpace, "artifact:./helper.sh — fallback text");
+    assert.ok(afterDotSlashText !== null);
+    assert.ok(!afterDotSlashText.includes("helper.sh"));
+    assert.ok(afterDotSlashText.includes('href="Report A.md"'));
+  });
+});
+
+describe("plugin RPC integration: dismissArtifact and baseline_hash", () => {
+  it("removes artifact from HTML, persists artifact:<href> in answer-done.json, skips history capture, and handles reloads", async () => {
+    const threadId = "thr_artifact_done";
+    const db = new Database(":memory:");
+    const files = new Map<string, { content: string; modifiedAtMs: number }>();
+    const h = await createPluginHarness({ db, files, threadId });
+
+    const htmlTurn1 = [
+      "<h2>Answer</h2>",
+      '<p>Summary referencing <a href="diff.html">Diff</a>.</p>',
+      "<hr>",
+      "<h2>Artifacts</h2>",
+      "<ul>",
+      '  <li><a href="./diff.html">P1 Prompt Diff</a></li>',
+      '  <li><a href="/home/ryan/code/scratch/scorecard.md">Scorecard</a></li>',
+      "</ul>",
+      "<hr>",
+      "<h2>Running</h2>",
+      "<p>Worker 1</p>",
+    ].join("\n");
+    files.set(h.htmlPath, { content: htmlTurn1, modifiedAtMs: 1000 });
+
+    const r1 = await h.rpc.read({ threadId, knownVersion: null });
+    assert.equal(r1.kind, "html");
+    assert.equal(r1.historyCount, 1);
+    await h.emitIdle();
+    const beforeDismiss = await h.rpc.read({ threadId, knownVersion: null });
+    assert.equal(beforeDismiss.kind, "html");
+
+    // Dismissing an artifact edits answer.html + answer-done.json without adding a history row or bumping historyVersion.
+    await h.rpc.dismissArtifact({ threadId, key: "artifact:diff.html" });
+    const afterFirst = await h.rpc.read({ threadId, knownVersion: null });
+    assert.equal(afterFirst.kind, "html");
+    assert.ok(!afterFirst.content.includes('href="./diff.html"'));
+    assert.ok(afterFirst.content.includes('<a href="diff.html">Diff</a>'));
+    assert.ok(afterFirst.content.includes("<h2>Artifacts</h2>"));
+    assert.deepEqual(afterFirst.done, ["artifact:diff.html"]);
+    assert.equal(afterFirst.historyCount, 1);
+    assert.equal(afterFirst.latestHistoryId, beforeDismiss.latestHistoryId);
+    assert.equal(afterFirst.historyVersion, beforeDismiss.historyVersion);
+
+    // Dismissing the last artifact removes <h2>Artifacts</h2> + divider <hr>, still with no phantom history row.
+    await h.rpc.dismissArtifact({ threadId, key: "artifact:/home/ryan/code/scratch/scorecard.md" });
+    const afterLast = await h.rpc.read({ threadId, knownVersion: null });
+    assert.equal(afterLast.kind, "html");
+    assert.ok(!afterLast.content.includes("<h2>Artifacts</h2>"));
+    assert.deepEqual(afterLast.done, ["artifact:diff.html", "artifact:/home/ryan/code/scratch/scorecard.md"]);
+    assert.equal(afterLast.historyCount, 1);
+    assert.equal(afterLast.historyVersion, beforeDismiss.historyVersion);
+
+    // Subsequent Running-only update after plugin reload still creates no phantom history row.
+    const h2 = await createPluginHarness({ db, files, threadId });
+    files.set(h2.htmlPath, {
+      content: afterLast.content.replace("<p>Worker 1</p>", "<p>Worker 2</p>"),
+      modifiedAtMs: 3000,
+    });
+    await h2.emitIdle();
+    const afterReloadRunning = await h2.rpc.read({ threadId, knownVersion: null });
+    assert.equal(afterReloadRunning.kind, "html");
+    assert.equal(afterReloadRunning.historyCount, 1);
+    assert.equal(afterReloadRunning.historyVersion, beforeDismiss.historyVersion);
+
+    // Next real agent write IS captured with the persisted artifact done keys.
+    const htmlTurn2 = "<h2>Answer</h2>\n<p>Turn 2</p>";
+    files.set(h2.htmlPath, { content: htmlTurn2, modifiedAtMs: 5000 });
+    h2.emitActive();
+    const r2 = await h2.rpc.read({ threadId, knownVersion: null });
+    assert.equal(r2.kind, "html");
+    assert.equal(r2.historyCount, 2);
+    const listed = await h2.rpc.history({ threadId, limit: 10 });
+    assert.deepEqual(listed.entries[0]!.done, [
+      "artifact:diff.html",
+      "artifact:/home/ryan/code/scratch/scorecard.md",
+    ]);
+
+    db.close();
+  });
+
+  it("handles no-op dismissal when artifact was already removed and preserves uncaptured agent updates", async () => {
+    const threadId = "thr_artifact_races";
+    const h = await createPluginHarness({ threadId });
+
+    const htmlTurn1 = [
+      "<h2>Answer</h2>",
+      "<p>Turn 1</p>",
+      "<hr>",
+      "<h2>Artifacts</h2>",
+      '<ul><li><a href="a.html">A</a></li></ul>',
+    ].join("\n");
+    h.files.set(h.htmlPath, { content: htmlTurn1, modifiedAtMs: 1000 });
+    await h.rpc.read({ threadId, knownVersion: null });
+    await h.emitIdle();
+
+    // Case 1: Agent writes Turn 2 without a.html before dismissArtifact runs -> Turn 2 is still captured.
+    const htmlTurn2 = "<h2>Answer</h2>\n<p>Turn 2 without A</p>";
+    h.files.set(h.htmlPath, { content: htmlTurn2, modifiedAtMs: 2000 });
+    await h.rpc.dismissArtifact({ threadId, key: "artifact:a.html" });
+    const r2 = await h.rpc.read({ threadId, knownVersion: null });
+    assert.equal(r2.kind, "html");
+    assert.equal(r2.historyCount, 2);
+    assert.deepEqual(r2.done, ["artifact:a.html"]);
+
+    // Case 2: Agent writes uncaptured Turn 3 that contains b.html, then dismissArtifact runs before any read.
+    await h.emitIdle();
+    const htmlTurn3 = [
+      "<h2>Answer</h2>",
+      "<p>Turn 3</p>",
+      "<hr>",
+      "<h2>Artifacts</h2>",
+      '<ul><li><a href="b.html">B</a></li></ul>',
+    ].join("\n");
+    h.files.set(h.htmlPath, { content: htmlTurn3, modifiedAtMs: 3000 });
+    await h.rpc.dismissArtifact({ threadId, key: "artifact:b.html" });
+
+    const r3 = await h.rpc.read({ threadId, knownVersion: null });
+    assert.equal(r3.kind, "html");
+    assert.equal(r3.historyCount, 3);
+    assert.ok(!r3.content.includes("<h2>Artifacts</h2>"));
+
+    const listed = await h.rpc.history({ threadId, limit: 10 });
+    assert.equal(listed.entries[0]!.html, htmlTurn3);
 
     h.db.close();
   });

@@ -16,9 +16,34 @@ export interface CollapsibleSection<T> {
 
 const EMPTY_SET: ReadonlySet<string> = new Set();
 
+export const ARTIFACT_DONE_PREFIX = "artifact:";
+
 /** Trimmed text with runs of whitespace collapsed; matches the server's heading normalization rule. */
 export function normalizeHeadingKey(text: string): string {
   return text.replace(/\s+/g, " ").trim();
+}
+
+/** Normalizes an artifact href for stable dismissal matching across client and server. */
+export function normalizeArtifactHref(href: string): string {
+  const trimmed = href.trim();
+  if (trimmed === "") return "";
+  return trimmed.replace(/^file:\/\//i, "").replace(/^(?:\.\/)+/, "");
+}
+
+/** Builds the answer-done.json key for an artifact: "artifact:<normalizedHref>", falling back to normalized text. */
+export function artifactDoneKey(href: string | null | undefined, fallbackText = ""): string {
+  const normalizedHref = href != null ? normalizeArtifactHref(href) : "";
+  if (normalizedHref !== "") return `${ARTIFACT_DONE_PREFIX}${normalizedHref}`;
+  const normalizedText = normalizeHeadingKey(fallbackText);
+  return normalizedText !== "" ? `${ARTIFACT_DONE_PREFIX}${normalizedText}` : "";
+}
+
+/** Normalizes an answer-done.json entry: collapses whitespace on topic headings, preserves artifact targets verbatim. */
+export function normalizeDoneEntry(entry: string): string {
+  const trimmed = entry.trim();
+  if (!trimmed.startsWith(ARTIFACT_DONE_PREFIX)) return normalizeHeadingKey(trimmed);
+  const target = trimmed.slice(ARTIFACT_DONE_PREFIX.length).trim();
+  return target !== "" ? `${ARTIFACT_DONE_PREFIX}${target}` : "";
 }
 
 function headingLevel(tagName: string): number | null {

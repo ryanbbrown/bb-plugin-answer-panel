@@ -34,6 +34,15 @@ Both writes check the SHA-256 that was read and read again when the agent change
 
 The pane hides each "For you" topic whose heading is in `answer-done.json`, also when the agent writes the topic again. When all topics are hidden, it also hides the "For you" heading and its `<hr>`. The agent reads `answer-done.json` to leave those topics out.
 
+## Artifacts section
+
+In an HTML answer, list items (`<li>`) inside `<h2>Artifacts</h2>` render as compact single-line rows with a file icon and a `×` dismiss button on the right. Clicking `×` hides the row and shows the same 5-second Undo bar with the link label. After 5 seconds the server:
+
+- Removes the matching `<li>` in place from `answer.html` (and removes `<h2>Artifacts</h2>` and its adjacent `<hr>` when no item is left).
+- Appends `"artifact:<normalizedHref>"` to `answer-done.json` (trimmed, with `file://` and leading `./` stripped; falling back to normalized `<li>` text when there is no `<a>`).
+
+On render, the pane hides any `<li>` inside `<h2>Artifacts</h2>` whose key is in `answer-done.json` (and hides `<h2>Artifacts</h2>` and its `<hr>` when all items are hidden). Hiding is scoped to `<h2>Artifacts</h2>`, so links to the same file in `Answer` or `For you` remain visible.
+
 ## Answer history
 
 For non-empty HTML answers, the server saves up to the latest 999 full snapshots in the plugin's SQLite database, including the entire `answer.html` content, the thread's `answer-done.json` list at capture time, the capture time, and the first line of the latest user message. It captures updates during active turns, on `thread.idle`, on `thread.failed`, and on reads, keeps every `Answer`, `For you`, `Specs`, and `<style>` revision, skips `Running`-only updates and `Done` clicks, and removes a thread's history when the thread is deleted.

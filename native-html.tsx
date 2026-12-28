@@ -9,9 +9,11 @@ import {
 } from "@get-bb/plugin-sdk/app";
 import {
   CollapsedStateStore,
+  artifactDoneKey,
   computeCollapsedNodes,
   findCollapsedSectionKeysContaining,
   findCollapsibleSections,
+  normalizeArtifactHref,
   normalizeHeadingKey,
   type CollapsibleSection,
 } from "./sections";
@@ -95,6 +97,17 @@ b,strong{font-weight:700}
 .answer-pane-history-item-body{padding:12px}
 .answer-pane-history-feed-footer{display:flex;justify-content:center;padding:4px 0}
 .answer-pane-history-status{padding:10px 0;font-size:12px;color:var(--muted-foreground)}
+.answer-pane-artifacts-list{list-style:none!important;padding-left:0!important;margin:.35em 0!important;display:flex;flex-direction:column;gap:1px}
+.answer-pane-artifact{margin:0!important;display:flex;align-items:center;gap:8px;padding:3px 4px 3px 6px;border-radius:6px;transition:background-color 110ms ease}
+.answer-pane-artifact:hover{background:color-mix(in srgb,var(--muted) 75%,transparent)}
+.answer-pane-artifact-icon{flex:none;color:var(--muted-foreground);display:inline-flex;opacity:.75}
+.answer-pane-artifact-label{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:13.5px;line-height:1.4}
+.answer-pane-artifact-label a{text-decoration:none}
+.answer-pane-artifact-label a:hover{text-decoration:underline}
+.answer-pane-artifact-dismiss{flex:none;display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;padding:0;border:0;border-radius:4px;background:transparent;color:var(--muted-foreground);cursor:pointer;opacity:.45;transition:opacity 110ms ease,background-color 110ms ease,color 110ms ease}
+.answer-pane-artifact:hover .answer-pane-artifact-dismiss,.answer-pane-artifact-dismiss:focus-visible{opacity:1}
+.answer-pane-artifact-dismiss:hover{background:color-mix(in srgb,var(--border) 70%,transparent);color:var(--foreground);opacity:1}
+.answer-pane-artifact-dismiss:focus-visible{outline:2px solid var(--primary);outline-offset:1px}
 .answer-pane-hidden{display:none!important}
 .answer-pane-collapsed{display:none!important}
 `;
@@ -103,12 +116,16 @@ const CHECK_ICON =
   '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>';
 const CHEVRON_ICON =
   '<svg class="answer-pane-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>';
+const FILE_ICON =
+  '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>';
+const X_ICON =
+  '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>';
 
 const NON_COLLAPSIBLE_ANCESTOR = "table, details, summary, blockquote, button";
 const collapsedStore = new CollapsedStateStore();
 const revealTargetByHost = new WeakMap<HTMLElement, (target: Element) => void>();
 
-/** Reads normalized heading text while ignoring plugin-injected buttons and preserving link-slot text before portal mount. */
+/** Reads normalized text while ignoring plugin-injected controls and preserving link-slot text before portal mount. */
 function extractHeadingText(element: Element): string {
   const parts: string[] = [];
   const walk = (node: Node) => {
@@ -117,7 +134,14 @@ function extractHeadingText(element: Element): string {
       return;
     }
     if (!(node instanceof Element)) return;
-    if (node.classList.contains("answer-pane-done") || node.classList.contains("answer-pane-collapse-btn")) return;
+    if (
+      node.classList.contains("answer-pane-done") ||
+      node.classList.contains("answer-pane-collapse-btn") ||
+      node.classList.contains("answer-pane-artifact-dismiss") ||
+      node.classList.contains("answer-pane-artifact-icon")
+    ) {
+      return;
+    }
     if (
       node.classList.contains("answer-pane-link-slot") &&
       node instanceof HTMLElement &&
@@ -136,10 +160,16 @@ function isForYou(element: Element): boolean {
   return element.tagName === "H2" && extractHeadingText(element).toLowerCase() === "for you";
 }
 
-/** The "For you" <h2>, the element where its topics end, and its section divider <hr>. */
-function forYouSection(container: HTMLElement): { heading: Element; end: Element | null; rule: Element | null } | null {
+function isArtifacts(element: Element): boolean {
+  return element.tagName === "H2" && extractHeadingText(element).toLowerCase() === "artifacts";
+}
+
+function namedH2Section(
+  container: HTMLElement,
+  predicate: (element: Element) => boolean,
+): { heading: Element; end: Element | null; rule: Element | null } | null {
   const children = Array.from(container.children);
-  const start = children.findIndex(isForYou);
+  const start = children.findIndex(predicate);
   if (start < 0) return null;
   const nextH2Index = children.findIndex((child, index) => index > start && child.tagName === "H2");
   const nextH2 = nextH2Index >= 0 ? children[nextH2Index]! : null;
@@ -151,6 +181,61 @@ function forYouSection(container: HTMLElement): { heading: Element; end: Element
     heading: children[start]!,
     end: trailingRule ?? nextH2,
     rule: trailingRule ?? leadingRule,
+  };
+}
+
+/** The "For you" <h2>, the element where its topics end, and its section divider <hr>. */
+function forYouSection(container: HTMLElement): { heading: Element; end: Element | null; rule: Element | null } | null {
+  return namedH2Section(container, isForYou);
+}
+
+/** The "Artifacts" <h2>, the element where its list ends, and its section divider <hr>. */
+function artifactsSection(container: HTMLElement): { heading: Element; end: Element | null; rule: Element | null } | null {
+  return namedH2Section(container, isArtifacts);
+}
+
+/** Direct-child <ul>/<ol> lists inside <h2>Artifacts</h2>. */
+function artifactLists(container: HTMLElement): HTMLElement[] {
+  const section = artifactsSection(container);
+  if (section === null) return [];
+  const lists: HTMLElement[] = [];
+  for (
+    let element: Element | null = section.heading.nextElementSibling;
+    element !== null && element !== section.end;
+    element = element.nextElementSibling
+  ) {
+    if ((element.tagName === "UL" || element.tagName === "OL") && element instanceof HTMLElement) {
+      lists.push(element);
+    }
+  }
+  return lists;
+}
+
+function extractArtifactInfo(li: HTMLElement): { key: string; label: string; normalizedHref: string } {
+  const linkCandidates = Array.from(
+    li.querySelectorAll(".answer-pane-link-slot, span[data-answer-pane-link-href], a[href]"),
+  );
+  for (const candidate of linkCandidates) {
+    if (!(candidate instanceof HTMLElement)) continue;
+    const rawHref = candidate.dataset.answerPaneLinkHref ?? candidate.getAttribute("href") ?? "";
+    const normalizedHref = normalizeArtifactHref(rawHref);
+    if (normalizedHref === "") continue;
+    const linkText =
+      candidate.dataset.answerPaneLinkText !== undefined
+        ? normalizeHeadingKey(candidate.dataset.answerPaneLinkText)
+        : extractHeadingText(candidate);
+    const label = linkText !== "" ? linkText : extractHeadingText(li);
+    return {
+      key: artifactDoneKey(normalizedHref),
+      label: label !== "" ? label : normalizedHref,
+      normalizedHref,
+    };
+  }
+  const text = extractHeadingText(li);
+  return {
+    key: artifactDoneKey(null, text),
+    label: text,
+    normalizedHref: "",
   };
 }
 
@@ -326,15 +411,65 @@ function addDoneButtons(container: HTMLElement, onDone: (key: string) => void): 
 }
 
 /**
- * Hides each "For you" topic whose heading is in `hiddenTopics`, plus any trailing divider <hr>
- * on the last visible topic, or the whole "For you" section and its divider <hr> when all topics are hidden.
+ * Formats <h2>Artifacts</h2> list items as compact 1-line rows with a file icon and, when `onDismiss`
+ * is provided (live view), a subtle × dismiss button keyed by "artifact:<normalizedHref>".
  */
-function applyHiddenTopics(container: HTMLElement, hiddenTopics: ReadonlySet<string>): void {
+function setupArtifactsSection(
+  container: HTMLElement,
+  onDismiss: ((key: string, label: string) => void) | null,
+): void {
+  for (const list of artifactLists(container)) {
+    list.classList.add("answer-pane-artifacts-list");
+    for (const child of Array.from(list.children)) {
+      if (child.tagName !== "LI" || !(child instanceof HTMLElement)) continue;
+      const { key, label, normalizedHref } = extractArtifactInfo(child);
+      if (key !== "") child.dataset.answerPaneArtifact = key;
+      child.classList.add("answer-pane-artifact");
+
+      const icon = document.createElement("span");
+      icon.className = "answer-pane-artifact-icon";
+      icon.setAttribute("aria-hidden", "true");
+      icon.innerHTML = FILE_ICON;
+
+      const labelWrap = document.createElement("span");
+      labelWrap.className = "answer-pane-artifact-label";
+      const tooltip =
+        normalizedHref !== "" && label !== "" && label !== normalizedHref
+          ? `${label} — ${normalizedHref}`
+          : label || normalizedHref;
+      if (tooltip !== "") labelWrap.title = tooltip;
+      labelWrap.append(...Array.from(child.childNodes));
+
+      child.append(icon, labelWrap);
+
+      if (onDismiss !== null && key !== "") {
+        const displayLabel = label !== "" ? label : normalizedHref;
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "answer-pane-artifact-dismiss";
+        button.setAttribute("aria-label", displayLabel !== "" ? `Dismiss ${displayLabel}` : "Dismiss artifact");
+        button.title = "Dismiss artifact";
+        button.innerHTML = X_ICON;
+        button.addEventListener("click", (event) => {
+          event.stopPropagation();
+          onDismiss(key, displayLabel);
+        });
+        child.append(button);
+      }
+    }
+  }
+}
+
+/**
+ * Hides each "For you" topic whose heading is in `hiddenItems`, plus any trailing divider <hr>
+ * on the last visible topic, or the whole "For you" section when all topics are hidden.
+ */
+function applyHiddenTopics(container: HTMLElement, hiddenItems: ReadonlySet<string>): void {
   const section = forYouSection(container);
   if (section === null) return;
   const headings = forYouHeadings(container);
   const hidden = headings.map((heading) =>
-    hiddenTopics.has(heading.dataset.answerPaneTopic ?? extractHeadingText(heading)),
+    hiddenItems.has(heading.dataset.answerPaneTopic ?? extractHeadingText(heading)),
   );
   const lastVisible = hidden.lastIndexOf(false);
   for (let i = 0; i < headings.length; i++) {
@@ -362,7 +497,96 @@ function applyHiddenTopics(container: HTMLElement, hiddenTopics: ReadonlySet<str
   ) {
     element.classList.toggle("answer-pane-hidden", allHidden);
   }
-  section.rule?.classList.toggle("answer-pane-hidden", allHidden);
+}
+
+/**
+ * Hides each <li> inside <h2>Artifacts</h2> whose key is in `hiddenItems`, and hides the entire
+ * <h2>Artifacts</h2> section when all items are hidden. Strictly scoped to <h2>Artifacts</h2>.
+ */
+function applyHiddenArtifacts(container: HTMLElement, hiddenItems: ReadonlySet<string>): void {
+  const section = artifactsSection(container);
+  if (section === null) return;
+  const lists = artifactLists(container);
+  let totalItems = 0;
+  let visibleItems = 0;
+  for (const list of lists) {
+    const items = Array.from(list.children).filter(
+      (child): child is HTMLElement => child.tagName === "LI" && child instanceof HTMLElement,
+    );
+    let listVisible = 0;
+    for (const item of items) {
+      totalItems++;
+      const key = item.dataset.answerPaneArtifact ?? extractArtifactInfo(item).key;
+      const hide = key !== "" && hiddenItems.has(key);
+      item.classList.toggle("answer-pane-hidden", hide);
+      if (!hide) {
+        visibleItems++;
+        listVisible++;
+      }
+    }
+    list.classList.toggle("answer-pane-hidden", items.length > 0 && listVisible === 0);
+  }
+  const allHidden = totalItems > 0 && visibleItems === 0;
+  for (
+    let element: Element | null = section.heading;
+    element !== null && element !== section.end;
+    element = element.nextElementSibling
+  ) {
+    if (lists.includes(element as HTMLElement)) {
+      if (allHidden) element.classList.add("answer-pane-hidden");
+      continue;
+    }
+    element.classList.toggle("answer-pane-hidden", allHidden);
+  }
+}
+
+/** Keeps section-level <hr> dividers adjacent to "For you" / "Artifacts" free of leading, trailing, or duplicate rules. */
+function applySectionDividerVisibility(container: HTMLElement): void {
+  const candidates = new Set<Element>();
+  for (const section of [forYouSection(container), artifactsSection(container)]) {
+    if (section === null) continue;
+    const before = section.heading.previousElementSibling;
+    if (before?.tagName === "HR") candidates.add(before);
+    if (section.rule !== null) candidates.add(section.rule);
+  }
+  if (candidates.size === 0) return;
+
+  for (const hr of candidates) {
+    hr.classList.remove("answer-pane-hidden");
+  }
+
+  const visible = Array.from(container.children).filter(
+    (child) => child.tagName !== "STYLE" && !child.classList.contains("answer-pane-hidden"),
+  );
+
+  const hasNonHrAfter = new Array<boolean>(visible.length).fill(false);
+  let seenNonHrAfter = false;
+  for (let i = visible.length - 1; i >= 0; i--) {
+    hasNonHrAfter[i] = seenNonHrAfter;
+    if (visible[i]!.tagName !== "HR") seenNonHrAfter = true;
+  }
+
+  let seenNonHrBefore = false;
+  let prevVisibleWasHr = false;
+  for (let i = 0; i < visible.length; i++) {
+    const child = visible[i]!;
+    if (child.tagName !== "HR") {
+      seenNonHrBefore = true;
+      prevVisibleWasHr = false;
+      continue;
+    }
+    if (candidates.has(child) && (!seenNonHrBefore || prevVisibleWasHr || !hasNonHrAfter[i])) {
+      child.classList.add("answer-pane-hidden");
+      continue;
+    }
+    prevVisibleWasHr = true;
+  }
+}
+
+function applyHiddenSections(container: HTMLElement, hiddenItems: ReadonlySet<string>): void {
+  applyHiddenTopics(container, hiddenItems);
+  applyHiddenArtifacts(container, hiddenItems);
+  applySectionDividerVisibility(container);
 }
 
 const MIN_COLUMN_WIDTH = 40;
@@ -529,6 +753,10 @@ function prepare(content: string, baseUrl: string): { body: HTMLElement; css: st
     if (href.startsWith("#")) continue;
     const target = resolveLink(href);
     const slot = doc.createElement("span");
+    if (href.trim() !== "") {
+      slot.dataset.answerPaneLinkHref = href;
+      slot.dataset.answerPaneLinkText = anchor.textContent ?? "";
+    }
     if (target === null) {
       slot.innerHTML = anchor.innerHTML;
     } else {
@@ -817,6 +1045,7 @@ function SnapshotFragment({
     const sections = collectCollapsibleSections(container);
     sectionsRef.current = sections;
     setupCollapsibleHeadings(sections, (key) => toggleCollapsedRef.current(key));
+    setupArtifactsSection(container, null);
     setLinks(found.map((link, index) => ({ ...link, slot: slots[index]! })));
     return stopFit;
   }, [entry.id, entry.html, entry.stylesCss, baseUrl, columnWidths, scopeClass]);
@@ -824,7 +1053,7 @@ function SnapshotFragment({
   useLayoutEffect(() => {
     const container = root.current;
     if (container === null) return;
-    applyHiddenTopics(container, doneSet);
+    applyHiddenSections(container, doneSet);
   }, [entry.id, entry.html, entry.stylesCss, baseUrl, doneSet]);
 
   useLayoutEffect(() => {
@@ -843,7 +1072,7 @@ function SnapshotFragment({
   );
 }
 
-/** Renders the live answer.html with Done buttons and live hiddenTopics. */
+/** Renders the live answer.html with Done/dismiss buttons and live hidden items. */
 function LiveHtml({
   content,
   baseUrl,
@@ -851,6 +1080,7 @@ function LiveHtml({
   hostId,
   hiddenTopics,
   onDone,
+  onDismissArtifact,
   columnWidths,
 }: {
   content: string;
@@ -859,6 +1089,7 @@ function LiveHtml({
   hostId: string;
   hiddenTopics: ReadonlySet<string>;
   onDone: (key: string) => void;
+  onDismissArtifact: (key: string, label: string) => void;
   columnWidths: ColumnWidths;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -873,6 +1104,8 @@ function LiveHtml({
   }
   const onDoneRef = useRef(onDone);
   onDoneRef.current = onDone;
+  const onDismissArtifactRef = useRef(onDismissArtifact);
+  onDismissArtifactRef.current = onDismissArtifact;
   const toggleCollapsedRef = useRef<(key: string) => void>(() => {});
   toggleCollapsedRef.current = (key: string) => {
     setCollapsedKeys(collapsedStore.toggle(threadId, key));
@@ -911,6 +1144,7 @@ function LiveHtml({
     sectionsRef.current = sections;
     setupCollapsibleHeadings(sections, (key) => toggleCollapsedRef.current(key));
     addDoneButtons(container, (key) => onDoneRef.current(key));
+    setupArtifactsSection(container, (key, label) => onDismissArtifactRef.current(key, label));
     setLinks(found.map((link, index) => ({ ...link, slot: slots[index]! })));
     return stopFit;
   }, [content, baseUrl, columnWidths]);
@@ -918,7 +1152,7 @@ function LiveHtml({
   useLayoutEffect(() => {
     const container = containerRef.current;
     if (container === null) return;
-    applyHiddenTopics(container, hiddenTopics);
+    applyHiddenSections(container, hiddenTopics);
   }, [content, baseUrl, hiddenTopics]);
 
   useLayoutEffect(() => {
@@ -1022,15 +1256,17 @@ export function NativeHtml({
   hostId,
   hiddenTopics,
   onDone,
+  onDismissArtifact,
   history,
 }: {
   content: string;
   baseUrl: string;
   threadId: string;
   hostId: string;
-  /** Keys of "For you" topics to hide. */
+  /** Keys of "For you" topics and "artifact:<href>" items to hide. */
   hiddenTopics: ReadonlySet<string>;
   onDone: (key: string) => void;
+  onDismissArtifact: (key: string, label: string) => void;
   history: AnswerHistoryController;
 }) {
   const root = useRef<HTMLDivElement>(null);
@@ -1078,6 +1314,7 @@ export function NativeHtml({
           hostId={hostId}
           hiddenTopics={hiddenTopics}
           onDone={onDone}
+          onDismissArtifact={onDismissArtifact}
           columnWidths={columnWidths.current}
         />
       ) : effectiveMode === "entry" ? (

@@ -2,9 +2,12 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   CollapsedStateStore,
+  artifactDoneKey,
   computeCollapsedNodes,
   findCollapsedSectionKeysContaining,
   findCollapsibleSections,
+  normalizeArtifactHref,
+  normalizeDoneEntry,
   normalizeHeadingKey,
   type SectionItem,
 } from "./sections.ts";
@@ -17,6 +20,42 @@ describe("normalizeHeadingKey", () => {
   it("trims and collapses internal whitespace runs", () => {
     assert.equal(normalizeHeadingKey("  For\n\t you  "), "For you");
     assert.equal(normalizeHeadingKey("   "), "");
+  });
+});
+
+describe("artifact key normalization", () => {
+  it("normalizes hrefs, falls back to text when href is absent/empty, and normalizes done entries", () => {
+    const hrefCases: Array<[string, string]> = [
+      ["p1-prompt-diff.html", "p1-prompt-diff.html"],
+      ["  ./p1-prompt-diff.html  ", "p1-prompt-diff.html"],
+      ["././nested/scorecard.md", "nested/scorecard.md"],
+      ["Report  A.md", "Report  A.md"],
+      ["./Report  A.md", "Report  A.md"],
+      ["/home/ryan/code/scratch/progression.md", "/home/ryan/code/scratch/progression.md"],
+      ["file:///home/ryan/code/scratch/progression.md", "/home/ryan/code/scratch/progression.md"],
+      ["https://example.com/a?x=1&y=2", "https://example.com/a?x=1&y=2"],
+      ["thread:thr_abc123", "thread:thr_abc123"],
+      ["./", ""],
+      ["file://", ""],
+      ["   ", ""],
+    ];
+    for (const [input, expected] of hrefCases) {
+      assert.equal(normalizeArtifactHref(input), expected, input);
+    }
+
+    assert.equal(artifactDoneKey("./report.md", "Report"), "artifact:report.md");
+    assert.equal(artifactDoneKey("Report  A.md", "Report A"), "artifact:Report  A.md");
+    assert.equal(artifactDoneKey("Report A.md", "Report A"), "artifact:Report A.md");
+    assert.equal(artifactDoneKey(null, "  Plain\tArtifact  "), "artifact:Plain Artifact");
+    assert.equal(artifactDoneKey(null, "./helper.sh — script"), "artifact:./helper.sh — script");
+    assert.equal(artifactDoneKey("", "Fallback Label"), "artifact:Fallback Label");
+    assert.equal(artifactDoneKey("   ", "   "), "");
+
+    assert.equal(normalizeDoneEntry("  Topic   A "), "Topic A");
+    assert.equal(normalizeDoneEntry("artifact:Report  A.md"), "artifact:Report  A.md");
+    assert.equal(normalizeDoneEntry("artifact:./helper.sh — script"), "artifact:./helper.sh — script");
+    assert.equal(normalizeDoneEntry("artifact:  Plain Text  "), "artifact:Plain Text");
+    assert.equal(normalizeDoneEntry("artifact:   "), "");
   });
 });
 
