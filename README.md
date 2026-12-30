@@ -25,33 +25,23 @@ When both files exist, the tab shows the one written last. Files larger than 5 M
 
 ## Done button
 
-In an HTML answer, each `<h3>` topic of the "For you" section (from `<h2>For you</h2>` to the next `<h2>` or `<hr>`) has a Done button. A click hides the topic and shows an Undo bar for 5 seconds. After 5 seconds the server:
+In an HTML answer, each `<h3>` topic of the "For you" section (from `<h2>For you</h2>` to the next `<h2>` or `<hr>`) has a Done button. A click hides the topic and shows an Undo bar for 5 seconds. After 5 seconds the server removes the topic directly from `answer.html`: the `<h3>` and everything after it up to the next `<h2>`, `<h3>`, or `<hr>`; also the "For you" heading and one `<hr>` when no topic is left. The server edits the file text in place, so the rest of the file keeps its formatting.
 
-- Removes the topic from `answer.html`: the `<h3>` and everything after it up to the next `<h2>`, `<h3>`, or `<hr>`; also the "For you" heading and one `<hr>` when no topic is left. The server edits the file text in place, so the rest of the file keeps its formatting.
-- Adds the heading to `answer-done.json` in the same folder, a JSON array of heading texts (trimmed, with runs of whitespace collapsed). It creates the file when it is missing.
-
-Both writes check the SHA-256 that was read and read again when the agent changed the file at the same time. The plugin sends no message to the agent.
-
-The pane hides each "For you" topic whose heading is in `answer-done.json`, also when the agent writes the topic again. When all topics are hidden, it also hides the "For you" heading and its `<hr>`. The agent reads `answer-done.json` to leave those topics out.
+The write checks the SHA-256 that was read and reads again when the agent changed the file at the same time. The plugin sends no message to the agent.
 
 ## Artifacts section
 
-In an HTML answer, list items (`<li>`) inside `<h2>Artifacts</h2>` render as compact single-line rows with a file icon and a `×` dismiss button on the right. Clicking `×` hides the row and shows the same 5-second Undo bar with the link label. After 5 seconds the server:
-
-- Removes the matching `<li>` in place from `answer.html` (and removes `<h2>Artifacts</h2>` and its adjacent `<hr>` when no item is left).
-- Appends `"artifact:<normalizedHref>"` to `answer-done.json` (trimmed, with `file://` and leading `./` stripped; falling back to normalized `<li>` text when there is no `<a>`).
-
-On render, the pane hides any `<li>` inside `<h2>Artifacts</h2>` whose key is in `answer-done.json` (and hides `<h2>Artifacts</h2>` and its `<hr>` when all items are hidden). Hiding is scoped to `<h2>Artifacts</h2>`, so links to the same file in `Answer` or `For you` remain visible.
+In an HTML answer, list items (`<li>`) inside `<h2>Artifacts</h2>` render as compact single-line rows with a file icon and a `×` dismiss button on the right. Clicking `×` hides the row and shows the same 5-second Undo bar with the link label. After 5 seconds the server removes the matching `<li>` in place from `answer.html` (and removes `<h2>Artifacts</h2>` and its adjacent `<hr>` when no item is left). Removal is scoped to `<h2>Artifacts</h2>`, so links to the same file in `Answer` or `For you` remain untouched.
 
 ## Answer history
 
-For non-empty HTML answers, the server saves up to the latest 999 full snapshots in the plugin's SQLite database, including the entire `answer.html` content, the thread's `answer-done.json` list at capture time, the capture time, and the first line of the latest user message. It captures updates during active turns, on `thread.idle`, on `thread.failed`, and on reads, keeps every `Answer`, `For you`, `Specs`, and `<style>` revision, skips `Running`-only updates and `Done` clicks, and removes a thread's history when the thread is deleted.
+For non-empty HTML answers, the server saves up to the latest 999 full snapshots in the plugin's SQLite database, including the entire `answer.html` content, the capture time, and the first line of the latest user message. It captures updates during active turns, on `thread.idle`, on `thread.failed`, and on reads, keeps every `Answer`, `For you`, `Specs`, and `<style>` revision, skips `Running`-only updates and `Done` clicks, and removes a thread's history when the thread is deleted.
 
-When more than one snapshot exists, a fixed bar at the top of the pane shows `‹`, the current position, `›`, and `All`. Stepping with `‹` and `›` renders the full historical snapshot read-only (including `Specs`, `Answer`, `For you`, `Running`, and the `Done` state at capture time, without `Done` buttons) along with a compact timestamp and prompt preview banner. `All` renders a newest-first feed of past snapshots in the pane's scroll area. Older rows captured before full snapshots show an `Answer only` badge. If a new snapshot arrives while browsing history, the pane keeps your current view and shows a `New answer` button to jump to latest.
+When more than one snapshot exists, a fixed bar at the top of the pane shows `‹`, the current position, `›`, and `All`. Stepping with `‹` and `›` renders the full historical snapshot read-only (including `Specs`, `Answer`, `For you`, `Running`, without `Done` buttons) along with a compact timestamp and prompt preview banner. `All` renders a newest-first feed of past snapshots in the pane's scroll area. Older rows captured before full snapshots show an `Answer only` badge. If a new snapshot arrives while browsing history, the pane keeps your current view and shows a `New answer` button to jump to latest.
 
 ## Updates
 
-While the tab is open and the window is visible, it asks the server once a second for the SHA-256 of the answer file and of `answer-done.json`, and reloads only when one changes. The pane keeps its scroll position when the answer changes.
+While the tab is open and the window is visible, the pane refreshes via realtime events and a fallback poll for changes to the answer file's SHA-256. The pane keeps its scroll position when the answer changes.
 
 The plugin does not tell agents to write the answer file. Put that rule in your agent instructions.
 

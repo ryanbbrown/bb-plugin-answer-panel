@@ -13,19 +13,17 @@ import {
 
 /** Answer files, relative to the thread's storage folder. */
 const ANSWER_FILES = { markdown: "answer.md", html: "answer.html" } as const;
-/** JSON array of dismissed "For you" topic headings and "artifact:<href>" keys. */
-const DONE_FILE = "answer-done.json";
 const MAX_BYTES = 5 * 1024 * 1024;
 export const MAX_HISTORY_PER_THREAD = 999;
 
 const answerSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("none") }).strict(),
-  // The answer, done list, and history summary are the same as the ones the caller already shows.
+  // The answer and history summary are the same as the ones the caller already shows.
   z.object({ kind: z.literal("unchanged") }).strict(),
   z
     .object({
       kind: z.enum(["markdown", "html"]),
-      // Changes when the answer file, done list, or answer history changes.
+      // Changes when the answer file or answer history changes.
       version: z.string(),
       modifiedAtMs: z.number().nullable(),
       content: z.string(),
@@ -35,8 +33,6 @@ const answerSchema = z.discriminatedUnion("kind", [
       storageRootPath: z.string(),
       // The thread's machine, for links to absolute file paths.
       hostId: z.string(),
-      // Dismissed "For you" topic headings and "artifact:<href>" keys to hide.
-      done: z.array(z.string()),
       historyCount: z.number().int().nonnegative(),
       latestHistoryId: z.number().int().positive().nullable(),
       // Changes only when answer_history rows change (not on post-finalization Running-only or Done edits).
@@ -282,18 +278,17 @@ export interface ExtractedFullSnapshot {
  * update the open row in place without accumulating extra history entries.
  * Returns null only when the HTML file is empty/whitespace.
  */
-export function extractFullSnapshot(content: string, done: readonly string[]): ExtractedFullSnapshot | null {
+export function extractFullSnapshot(content: string): ExtractedFullSnapshot | null {
   if (content.trim() === "") return null;
   const stripped = stripRunningSection(content);
   const hashSource = hasRenderedContent(stripped) ? stripped : "";
   const normalized = hashSource.replace(/\r\n?/g, "\n").trim();
   const snapshotHash = createHash("sha256").update(normalized, "utf8").digest("hex");
   const legacyAnswer = extractAnswerSection(content);
-  const normalizedDone = done.map(normalizeDoneEntry).filter((item) => item !== "");
   return {
     snapshotHash,
     fullHtml: content,
-    doneJson: JSON.stringify(normalizedDone),
+    doneJson: "[]",
     answerHtml: legacyAnswer?.answerHtml ?? "",
     stylesCss: legacyAnswer?.stylesCss ?? extractStylesCss(content),
     legacyAnswerHash: legacyAnswer?.answerHash ?? null,
@@ -598,10 +593,11 @@ export function removeArtifact(content: string, key: string): string | null {
 type AnswerKind = keyof typeof ANSWER_FILES;
 type ReadFile = Awaited<ReturnType<BbPluginApi["sdk"]["files"]["read"]>>;
 
-function parseDoneList(content: string | null): string[] {
-  if (content === null) return [];
+/** Parses legacy done_json arrays stored on older historical snapshots. */
+function parseDoneJson(doneJson: string | null): string[] {
+  if (doneJson === null) return [];
   try {
-    const value: unknown = JSON.parse(content);
+    const value: unknown = JSON.parse(doneJson);
     return Array.isArray(value)
       ? value
           .filter((item): item is string => typeof item === "string")
@@ -611,12 +607,6 @@ function parseDoneList(content: string | null): string[] {
   } catch {
     return [];
   }
-}
-
-/** The entries in answer-done.json; an unreadable file counts as an empty list. */
-function doneList(file: ReadFile | null): string[] {
-  if (file === null || file.contentEncoding !== "utf8") return [];
-  return parseDoneList(file.content);
 }
 
 function httpStatus(error: unknown): number | null {
@@ -683,10 +673,6 @@ interface HistoryEntryRow {
   done_json: string | null;
   prompt_preview: string | null;
   recorded_at_ms: number;
-}
-
-function parseDoneJson(doneJson: string | null): string[] {
-  return parseDoneList(doneJson);
 }
 
 export function createHistoryStore(db: HistoryDatabase) {
@@ -780,10 +766,9 @@ export function createHistoryStore(db: HistoryDatabase) {
   function recordSnapshot(
     threadId: string,
     content: string,
-    done: readonly string[],
     modifiedAtMs: number | null,
   ): number | null {
-    const snapshot = extractFullSnapshot(content, done);
+    const snapshot = extractFullSnapshot(content);
     if (snapshot === null) return null;
     const recordedAtMs = modifiedAtMs !== null && modifiedAtMs > 0 ? modifiedAtMs : Date.now();
     const latest = stmtLatest.get(threadId);
@@ -813,9 +798,7 @@ export function createHistoryStore(db: HistoryDatabase) {
     if (latest !== undefined && latest.answer_hash === snapshot.snapshotHash) {
       if (
         latest.finalized === 0 &&
-        (latest.baseline_hash !== null ||
-          latest.full_html !== snapshot.fullHtml ||
-          latest.done_json !== snapshot.doneJson)
+        (latest.baseline_hash !== null || latest.full_html !== snapshot.fullHtml)
       ) {
         stmtUpdateOpen.run(
           snapshot.snapshotHash,
@@ -856,12 +839,11 @@ export function createHistoryStore(db: HistoryDatabase) {
     (
       threadId: string,
       preDoneContent: string,
-      preDoneDone: readonly string[],
       preDoneModifiedAtMs: number | null,
       postDoneContent: string,
     ): number | null => {
-      const insertedId = recordSnapshot(threadId, preDoneContent, preDoneDone, preDoneModifiedAtMs);
-      const postDoneSnapshot = extractFullSnapshot(postDoneContent, []);
+      const insertedId = recordSnapshot(threadId, preDoneContent, preDoneModifiedAtMs);
+      const postDoneSnapshot = extractFullSnapshot(postDoneContent);
       if (postDoneSnapshot !== null) {
         const latest = stmtLatest.get(threadId);
         if (latest !== undefined) {
@@ -975,13 +957,11 @@ type FileSnapshot =
       baseUrl: string;
       storageRootPath: string;
       hostId: string;
-      done: string[];
     };
 
 interface LocalStatStamp {
   markdown: FileStatKey | null;
   html: FileStatKey | null;
-  done: FileStatKey | null;
 }
 
 interface CachedRead {
@@ -996,11 +976,7 @@ function sameFileStat(a: FileStatKey | null, b: FileStatKey | null): boolean {
 }
 
 function sameLocalStamp(a: LocalStatStamp, b: LocalStatStamp): boolean {
-  return (
-    sameFileStat(a.markdown, b.markdown) &&
-    sameFileStat(a.html, b.html) &&
-    sameFileStat(a.done, b.done)
-  );
+  return sameFileStat(a.markdown, b.markdown) && sameFileStat(a.html, b.html);
 }
 
 function setBounded<K, V>(map: Map<K, V>, key: K, value: V): void {
@@ -1052,10 +1028,6 @@ async function readLocalFile(filePath: string, info: FileStatKey): Promise<{
     modifiedAtMs: Math.floor(info.mtimeMs),
     isUtf8,
   };
-}
-
-function doneListFromContent(content: string | null): string[] {
-  return parseDoneList(content);
 }
 
 export default async function plugin(bb: BbPluginApi) {
@@ -1143,7 +1115,6 @@ export default async function plugin(bb: BbPluginApi) {
   async function recordAnswerHistory(
     threadId: string,
     content: string,
-    done: readonly string[],
     modifiedAtMs: number | null,
     generation: number,
   ): Promise<void> {
@@ -1151,7 +1122,7 @@ export default async function plugin(bb: BbPluginApi) {
     try {
       const insertedId = await withHistoryLock(threadId, () => {
         if ((readGeneration.get(threadId) ?? 0) !== generation) return null;
-        return historyStore.recordSnapshot(threadId, content, done, modifiedAtMs);
+        return historyStore.recordSnapshot(threadId, content, modifiedAtMs);
       });
       if (insertedId !== null) {
         void backfillPromptPreview(threadId, insertedId);
@@ -1304,12 +1275,11 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   async function statLocalStamp(storageRootPath: string): Promise<LocalStatStamp> {
-    const [markdown, html, done] = await Promise.all([
+    const [markdown, html] = await Promise.all([
       statLocalFile(path.join(storageRootPath, ANSWER_FILES.markdown)),
       statLocalFile(path.join(storageRootPath, ANSWER_FILES.html)),
-      statLocalFile(path.join(storageRootPath, DONE_FILE)),
     ]);
-    return { markdown, html, done };
+    return { markdown, html };
   }
 
   async function loadSnapshotLocal(
@@ -1334,28 +1304,23 @@ export default async function plugin(bb: BbPluginApi) {
     }
     const [kind, fileStat] = candidates.reduce((a, b) => (b[1].mtimeMs > a[1].mtimeMs ? b : a));
     if (fileStat.size > MAX_BYTES) throw new Error(`${ANSWER_FILES[kind]} is larger than 5 MiB.`);
-    const [file, doneFile, hostId] = await Promise.all([
+    const [file, hostId] = await Promise.all([
       readLocalFile(path.join(location.storageRootPath, ANSWER_FILES[kind]), fileStat),
-      stamp.done !== null && stamp.done.size <= MAX_BYTES
-        ? readLocalFile(path.join(location.storageRootPath, DONE_FILE), stamp.done)
-        : Promise.resolve(null),
       resolveThreadHostId(threadId, location),
     ]);
     if (file.sizeBytes > MAX_BYTES) throw new Error(`${ANSWER_FILES[kind]} is larger than 5 MiB.`);
     if (!file.isUtf8) throw new Error(`${ANSWER_FILES[kind]} is not UTF-8 text.`);
-    const done = doneListFromContent(doneFile?.isUtf8 ? doneFile.content : null);
     if (kind === "html" && (readGeneration.get(threadId) ?? 0) === generation) {
-      await recordAnswerHistory(threadId, file.content, done, file.modifiedAtMs, generation);
+      await recordAnswerHistory(threadId, file.content, file.modifiedAtMs, generation);
     }
     const snapshot: FileSnapshot = {
       kind,
-      baseVersion: `${file.sha256}:${doneFile?.sha256 ?? ""}`,
+      baseVersion: file.sha256,
       modifiedAtMs: file.modifiedAtMs,
       content: file.content,
       baseUrl: `/api/v1/threads/${encodeURIComponent(threadId)}/thread-storage/files/`,
       storageRootPath: location.storageRootPath,
       hostId,
-      done,
     };
     if ((readGeneration.get(threadId) ?? 0) === generation) {
       setBounded(readCache, threadId, { snapshot, expiresAt: Infinity, localStamp: stamp });
@@ -1373,10 +1338,9 @@ export default async function plugin(bb: BbPluginApi) {
       return cached.snapshot;
     }
     const { storageRootPath, storageHostId } = location;
-    const [markdown, html, doneFile] = await Promise.all([
+    const [markdown, html] = await Promise.all([
       readIfPresent(storageRootPath, storageHostId, ANSWER_FILES.markdown),
       readIfPresent(storageRootPath, storageHostId, ANSWER_FILES.html),
-      readIfPresent(storageRootPath, storageHostId, DONE_FILE),
     ]);
     // When both files exist, the one written last is the answer.
     const candidates = (
@@ -1397,19 +1361,17 @@ export default async function plugin(bb: BbPluginApi) {
     );
     if (file.contentEncoding !== "utf8") throw new Error(`${ANSWER_FILES[kind]} is not UTF-8 text.`);
     if (file.sizeBytes > MAX_BYTES) throw new Error(`${ANSWER_FILES[kind]} is larger than 5 MiB.`);
-    const done = doneList(doneFile);
     if (kind === "html" && (readGeneration.get(threadId) ?? 0) === generation) {
-      await recordAnswerHistory(threadId, file.content, done, file.modifiedAtMs ?? null, generation);
+      await recordAnswerHistory(threadId, file.content, file.modifiedAtMs ?? null, generation);
     }
     const snapshot: FileSnapshot = {
       kind,
-      baseVersion: `${file.sha256}:${doneFile?.sha256 ?? ""}`,
+      baseVersion: file.sha256,
       modifiedAtMs: file.modifiedAtMs ?? null,
       content: file.content,
       baseUrl: `/api/v1/threads/${encodeURIComponent(threadId)}/thread-storage/files/`,
       storageRootPath,
       hostId: await resolveThreadHostId(threadId, location),
-      done,
     };
     if ((readGeneration.get(threadId) ?? 0) === generation) {
       setBounded(readCache, threadId, { snapshot, expiresAt: Date.now() + REMOTE_READ_TTL_MS });
@@ -1542,13 +1504,10 @@ export default async function plugin(bb: BbPluginApi) {
 
   async function applyDismissal(
     threadId: string,
-    doneEntry: string,
     removeFromHtml: (content: string) => string | null,
   ): Promise<void> {
     const { storageRootPath, hostId } = await bb.sdk.threads.storageLocation({ threadId });
     const insertedId = await withHistoryLock(threadId, async () => {
-      const preDoneFile = await readIfPresent(storageRootPath, hostId, DONE_FILE);
-      const preDone = doneList(preDoneFile);
       const htmlResult = await updateFile(storageRootPath, hostId, ANSWER_FILES.html, (file) =>
         file === null || file.contentEncoding !== "utf8" ? null : removeFromHtml(file.content),
       );
@@ -1560,7 +1519,6 @@ export default async function plugin(bb: BbPluginApi) {
         return historyStore.recordDoneBaseline(
           threadId,
           htmlResult.before.content,
-          preDone,
           htmlResult.before.modifiedAtMs ?? null,
           htmlResult.after,
         );
@@ -1572,10 +1530,6 @@ export default async function plugin(bb: BbPluginApi) {
     if (insertedId !== null) {
       void backfillPromptPreview(threadId, insertedId);
     }
-    await updateFile(storageRootPath, hostId, DONE_FILE, (file) => {
-      const done = doneList(file);
-      return done.includes(doneEntry) ? null : `${JSON.stringify([...done, doneEntry], null, 2)}\n`;
-    });
     invalidateRead(threadId);
     publishChanged(threadId);
   }
@@ -1601,7 +1555,6 @@ export default async function plugin(bb: BbPluginApi) {
         baseUrl: snapshot.baseUrl,
         storageRootPath: snapshot.storageRootPath,
         hostId: snapshot.hostId,
-        done: snapshot.done,
         historyCount: history.historyCount,
         latestHistoryId: history.latestHistoryId,
         historyVersion: history.historyVersion,
@@ -1613,7 +1566,7 @@ export default async function plugin(bb: BbPluginApi) {
     markDone: async ({ threadId, heading }) => {
       const key = headingKey(heading);
       if (key === "") return {};
-      await applyDismissal(threadId, key, (content) => removeTopic(content, key));
+      await applyDismissal(threadId, (content) => removeTopic(content, key));
       return {};
     },
     dismissArtifact: async ({ threadId, key }) => {
@@ -1624,7 +1577,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (!normalized.startsWith(ARTIFACT_DONE_PREFIX) || normalized === ARTIFACT_DONE_PREFIX) {
         return {};
       }
-      await applyDismissal(threadId, normalized, (content) => removeArtifact(content, normalized));
+      await applyDismissal(threadId, (content) => removeArtifact(content, normalized));
       return {};
     },
   });

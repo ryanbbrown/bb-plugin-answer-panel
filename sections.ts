@@ -30,7 +30,7 @@ export function normalizeArtifactHref(href: string): string {
   return trimmed.replace(/^file:\/\//i, "").replace(/^(?:\.\/)+/, "");
 }
 
-/** Builds the answer-done.json key for an artifact: "artifact:<normalizedHref>", falling back to normalized text. */
+/** Builds the dismissal key for an artifact: "artifact:<normalizedHref>", falling back to normalized text. */
 export function artifactDoneKey(href: string | null | undefined, fallbackText = ""): string {
   const normalizedHref = href != null ? normalizeArtifactHref(href) : "";
   if (normalizedHref !== "") return `${ARTIFACT_DONE_PREFIX}${normalizedHref}`;
@@ -38,7 +38,7 @@ export function artifactDoneKey(href: string | null | undefined, fallbackText = 
   return normalizedText !== "" ? `${ARTIFACT_DONE_PREFIX}${normalizedText}` : "";
 }
 
-/** Normalizes an answer-done.json entry: collapses whitespace on topic headings, preserves artifact targets verbatim. */
+/** Normalizes a dismissal key: collapses whitespace on topic headings, preserves artifact targets verbatim. */
 export function normalizeDoneEntry(entry: string): string {
   const trimmed = entry.trim();
   if (!trimmed.startsWith(ARTIFACT_DONE_PREFIX)) return normalizeHeadingKey(trimmed);

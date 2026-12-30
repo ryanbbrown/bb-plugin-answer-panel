@@ -56,13 +56,13 @@ describe("stripRunningSection and extractFullSnapshot", () => {
     const specsChanged = base.replace("<p>Spec v1</p>", "<p>Spec v2</p>");
     const styleChanged = base.replace("color: red;", "color: blue;");
 
-    const sBase = extractFullSnapshot(base, []);
-    const sRunningChanged = extractFullSnapshot(runningChanged, []);
-    const sRunningRemoved = extractFullSnapshot(runningRemoved, []);
-    const sAnswerChanged = extractFullSnapshot(answerChanged, []);
-    const sForYouChanged = extractFullSnapshot(forYouChanged, []);
-    const sSpecsChanged = extractFullSnapshot(specsChanged, []);
-    const sStyleChanged = extractFullSnapshot(styleChanged, []);
+    const sBase = extractFullSnapshot(base);
+    const sRunningChanged = extractFullSnapshot(runningChanged);
+    const sRunningRemoved = extractFullSnapshot(runningRemoved);
+    const sAnswerChanged = extractFullSnapshot(answerChanged);
+    const sForYouChanged = extractFullSnapshot(forYouChanged);
+    const sSpecsChanged = extractFullSnapshot(specsChanged);
+    const sStyleChanged = extractFullSnapshot(styleChanged);
 
     assert.ok(sBase && sRunningChanged && sRunningRemoved);
     assert.ok(sAnswerChanged && sForYouChanged && sSpecsChanged && sStyleChanged);
@@ -97,8 +97,8 @@ describe("stripRunningSection and extractFullSnapshot", () => {
 
     assert.equal(stripRunningSection(withRunningMiddle), withoutRunning);
     assert.equal(
-      extractFullSnapshot(withRunningMiddle, [])?.snapshotHash,
-      extractFullSnapshot(withoutRunning, [])?.snapshotHash,
+      extractFullSnapshot(withRunningMiddle)?.snapshotHash,
+      extractFullSnapshot(withoutRunning)?.snapshotHash,
     );
   });
 
@@ -107,9 +107,9 @@ describe("stripRunningSection and extractFullSnapshot", () => {
     const run2 = "<style>p { margin: 0; }</style>\n<h2>Running</h2>\n<p>Step 2</p>";
     const run3 = "<h2>Running</h2>\n<p>Step 3</p>";
 
-    const s1 = extractFullSnapshot(run1, []);
-    const s2 = extractFullSnapshot(run2, []);
-    const s3 = extractFullSnapshot(run3, []);
+    const s1 = extractFullSnapshot(run1);
+    const s2 = extractFullSnapshot(run2);
+    const s3 = extractFullSnapshot(run3);
 
     assert.ok(s1 && s2 && s3);
     assert.equal(s1.snapshotHash, s2.snapshotHash);
@@ -121,14 +121,14 @@ describe("stripRunningSection and extractFullSnapshot", () => {
 
   it("captures non-empty HTML without <h2>Answer</h2> and skips empty HTML", () => {
     const html = "<h2>For you</h2>\n<h3>Approve deploy</h3>\n<p>Ready to ship.</p>";
-    const snap = extractFullSnapshot(html, ["  Old   topic  "]);
+    const snap = extractFullSnapshot(html);
     assert.ok(snap);
     assert.equal(snap.fullHtml, html);
     assert.equal(snap.answerHtml, "");
     assert.equal(snap.legacyAnswerHash, null);
-    assert.equal(snap.doneJson, JSON.stringify(["Old topic"]));
+    assert.equal(snap.doneJson, "[]");
 
-    assert.equal(extractFullSnapshot("   \n\t  ", []), null);
+    assert.equal(extractFullSnapshot("   \n\t  "), null);
   });
 });
 
@@ -190,7 +190,7 @@ describe("HISTORY_MIGRATIONS and legacy compatibility", () => {
     assert.deepEqual(before.entries[0]!.done, []);
 
     // Reading the current answer.html backfills the latest legacy row in place without inserting a duplicate.
-    const insertedId = store.recordSnapshot("thr_legacy", latestHtml, ["Done item"], 9999);
+    const insertedId = store.recordSnapshot("thr_legacy", latestHtml, 9999);
     assert.equal(insertedId, null);
 
     const summary = store.getSummary("thr_legacy");
@@ -203,7 +203,7 @@ describe("HISTORY_MIGRATIONS and legacy compatibility", () => {
     assert.equal(latestRow.isFullSnapshot, true);
     assert.equal(latestRow.html, latestHtml);
     assert.equal(latestRow.stylesCss, "");
-    assert.deepEqual(latestRow.done, ["Done item"]);
+    assert.deepEqual(latestRow.done, []);
     assert.equal(latestRow.recordedAtMs, 2000);
     assert.equal(latestRow.promptPreview, "Second prompt");
 
@@ -217,7 +217,7 @@ describe("HISTORY_MIGRATIONS and legacy compatibility", () => {
 
     // Finalized state was preserved, so a Running-only edit after backfill does not insert or overwrite.
     const runningHtml = `${latestHtml}\n<hr>\n<h2>Running</h2>\n<p>Background job</p>`;
-    assert.equal(store.recordSnapshot("thr_legacy", runningHtml, ["Done item"], 10_000), null);
+    assert.equal(store.recordSnapshot("thr_legacy", runningHtml, 10_000), null);
     assert.equal(store.getSummary("thr_legacy").historyCount, 2);
 
     db.close();
@@ -245,37 +245,31 @@ describe("createHistoryStore state transitions", () => {
     const cases: Array<{
       name: string;
       nextHtml: string;
-      nextDone: string[];
       expectNewRow: boolean;
     }> = [
       {
         name: "Running-only edit updates open row in place",
         nextHtml: base.replace("<p>Step 1</p>", "<p>Step 2</p>"),
-        nextDone: ["Earlier"],
         expectNewRow: false,
       },
       {
         name: "Answer edit inserts a new row and finalizes prior row",
         nextHtml: base.replace("<p>First draft</p>", "<p>Revised answer</p>"),
-        nextDone: ["Earlier"],
         expectNewRow: true,
       },
       {
         name: "For you edit inserts a new row and finalizes prior row",
         nextHtml: base.replace("<p>Details A</p>", "<p>Details B</p>"),
-        nextDone: ["Earlier", "Topic A"],
         expectNewRow: true,
       },
       {
         name: "Specs edit inserts a new row and finalizes prior row",
         nextHtml: base.replace("<p>Spec v1</p>", "<p>Spec v2</p>"),
-        nextDone: ["Earlier"],
         expectNewRow: true,
       },
       {
         name: "style edit inserts a new row and finalizes prior row",
         nextHtml: base.replace("color: red;", "color: blue;"),
-        nextDone: ["Earlier"],
         expectNewRow: true,
       },
     ];
@@ -285,10 +279,10 @@ describe("createHistoryStore state transitions", () => {
       const store = createHistoryStore(db);
       const threadId = `thr_case_${tc.name}`;
 
-      const id1 = store.recordSnapshot(threadId, base, ["Earlier"], 1000);
+      const id1 = store.recordSnapshot(threadId, base, 1000);
       assert.ok(id1 !== null, tc.name);
 
-      const id2 = store.recordSnapshot(threadId, tc.nextHtml, tc.nextDone, 1100);
+      const id2 = store.recordSnapshot(threadId, tc.nextHtml, 1100);
       if (tc.expectNewRow) {
         assert.ok(id2 !== null && id2 > id1, tc.name);
         assert.equal(store.getSummary(threadId).historyCount, 2, tc.name);
@@ -307,7 +301,7 @@ describe("createHistoryStore state transitions", () => {
         );
         const listed = store.list(threadId, 10, null);
         assert.equal(listed.entries[0]!.html, tc.nextHtml, tc.name);
-        assert.deepEqual(listed.entries[0]!.done, tc.nextDone, tc.name);
+        assert.deepEqual(listed.entries[0]!.done, [], tc.name);
         assert.equal(listed.entries[1]!.html, base, tc.name);
       } else {
         assert.equal(id2, null, tc.name);
@@ -336,20 +330,20 @@ describe("createHistoryStore state transitions", () => {
     ].join("\n");
     const v2 = v1.replace("<p>Answer v1</p>", "<p>Answer v2</p>");
 
-    const id1 = store.recordSnapshot(threadId, v1, ["Earlier"], 1000);
+    const id1 = store.recordSnapshot(threadId, v1, 1000);
     assert.ok(id1 !== null);
     store.finalize(threadId);
     const afterTurn1 = store.getSummary(threadId);
 
     // Post-finalization Running-only update does not insert or bump historyVersion.
     const postFinalRunning = v1.replace("<p>Step 1</p>", "<p>Step 2</p>");
-    assert.equal(store.recordSnapshot(threadId, postFinalRunning, ["Earlier"], 1500), null);
+    assert.equal(store.recordSnapshot(threadId, postFinalRunning, 1500), null);
     assert.deepEqual(store.getSummary(threadId), afterTurn1);
 
     // Editing to v2 and reverting back to v1 within an open turn preserves both v2 and the revert.
-    const id2 = store.recordSnapshot(threadId, v2, ["Earlier"], 2000);
+    const id2 = store.recordSnapshot(threadId, v2, 2000);
     assert.ok(id2 !== null && id2 > id1);
-    const id3 = store.recordSnapshot(threadId, v1, ["Earlier"], 2100);
+    const id3 = store.recordSnapshot(threadId, v1, 2100);
     assert.ok(id3 !== null && id3 > id2);
     store.finalize(threadId);
 
@@ -370,7 +364,7 @@ describe("createHistoryStore state transitions", () => {
       )
       .run("thr_legacy_open", legacyExtracted.answerHash, legacyExtracted.answerHtml, "", "Prompt", 1000, 0);
     const legacyId = Number(legacyInfo.lastInsertRowid);
-    const newId = store.recordSnapshot("thr_legacy_open", "<h2>Answer</h2>\n<p>New full answer</p>", [], 2000);
+    const newId = store.recordSnapshot("thr_legacy_open", "<h2>Answer</h2>\n<p>New full answer</p>", 2000);
     assert.ok(newId !== null && newId > legacyId);
     const legacyRows = db
       .prepare<[string], { id: number; finalized: number }>(
@@ -396,29 +390,29 @@ describe("createHistoryStore state transitions", () => {
     const ans1 = "<h2>Answer</h2>\n<p>First answer</p>\n<hr>\n<h2>Running</h2>\n<p>Step 3</p>";
     const ans2 = "<h2>Answer</h2>\n<p>Second answer</p>";
 
-    const id1 = store.recordSnapshot(threadId, run1, [], 1000);
+    const id1 = store.recordSnapshot(threadId, run1, 1000);
     assert.ok(id1 !== null);
-    assert.equal(store.recordSnapshot(threadId, run2, [], 1100), null);
-    assert.equal(store.recordSnapshot(threadId, run3, [], 1200), null);
+    assert.equal(store.recordSnapshot(threadId, run2, 1100), null);
+    assert.equal(store.recordSnapshot(threadId, run3, 1200), null);
     assert.equal(store.getSummary(threadId).historyCount, 1);
     assert.equal(store.list(threadId, 10, null).entries[0]!.html, run3);
 
     // First real Answer replaces the open Running-only placeholder row; subsequent Answer inserts a second row.
-    assert.equal(store.recordSnapshot(threadId, ans1, [], 1300), null);
+    assert.equal(store.recordSnapshot(threadId, ans1, 1300), null);
     assert.equal(store.getSummary(threadId).historyCount, 1);
     assert.equal(store.list(threadId, 10, null).entries[0]!.html, ans1);
 
-    const id2 = store.recordSnapshot(threadId, ans2, [], 1400);
+    const id2 = store.recordSnapshot(threadId, ans2, 1400);
     assert.ok(id2 !== null && id2 > id1);
     assert.equal(store.getSummary(threadId).historyCount, 2);
 
     // Post-finalization Running-only updates on a Running-only turn also stay at 1 row.
     const thread2 = "thr_running_final";
-    const f1 = store.recordSnapshot(thread2, run1, [], 1000);
+    const f1 = store.recordSnapshot(thread2, run1, 1000);
     assert.ok(f1 !== null);
-    assert.equal(store.recordSnapshot(thread2, run2, [], 1100), null);
+    assert.equal(store.recordSnapshot(thread2, run2, 1100), null);
     store.finalize(thread2);
-    assert.equal(store.recordSnapshot(thread2, run3, [], 1200), null);
+    assert.equal(store.recordSnapshot(thread2, run3, 1200), null);
     assert.equal(store.getSummary(thread2).historyCount, 1);
 
     // Done removing the last For you topic leaving only Running does not create phantom rows on Running edits.
@@ -426,11 +420,11 @@ describe("createHistoryStore state transitions", () => {
     const preDone = "<h2>For you</h2>\n<h3>Only topic</h3>\n<p>Body</p>\n<hr>\n<h2>Running</h2>\n<p>Worker 1</p>";
     const postDone = "<h2>Running</h2>\n<p>Worker 1</p>";
     const postDoneRunning2 = "<h2>Running</h2>\n<p>Worker 2</p>";
-    assert.ok(store.recordSnapshot(thread3, preDone, [], 1000) !== null);
+    assert.ok(store.recordSnapshot(thread3, preDone, 1000) !== null);
     store.finalize(thread3);
-    store.recordDoneBaseline(thread3, preDone, [], 1000, postDone);
-    assert.equal(store.recordSnapshot(thread3, postDone, ["Only topic"], 1100), null);
-    assert.equal(store.recordSnapshot(thread3, postDoneRunning2, ["Only topic"], 1200), null);
+    store.recordDoneBaseline(thread3, preDone, 1000, postDone);
+    assert.equal(store.recordSnapshot(thread3, postDone, 1100), null);
+    assert.equal(store.recordSnapshot(thread3, postDoneRunning2, 1200), null);
     assert.equal(store.getSummary(thread3).historyCount, 1);
 
     db.close();
@@ -650,12 +644,12 @@ describe("plugin RPC integration: markDone exclusion and baseline_hash", () => {
     assert.equal(beforeMarkDone.kind, "html");
     assert.equal(beforeMarkDone.historyCount, 1);
 
-    // markDone edits answer.html and answer-done.json, but MUST NOT add a history row or bump historyVersion.
+    // markDone deletes the topic block from answer.html without creating answer-done.json or adding a history row.
     await h.rpc.markDone({ threadId, heading: "Topic A" });
+    assert.equal(h.files.has(path.join(path.dirname(h.htmlPath), "answer-done.json")), false);
     const afterMarkDone = await h.rpc.read({ threadId, knownVersion: null });
     assert.equal(afterMarkDone.kind, "html");
     assert.ok(!afterMarkDone.content.includes("<h3>Topic A</h3>"));
-    assert.deepEqual(afterMarkDone.done, ["Topic A"]);
     assert.equal(afterMarkDone.historyCount, 1);
     assert.equal(afterMarkDone.latestHistoryId, beforeMarkDone.latestHistoryId);
     assert.equal(afterMarkDone.historyVersion, beforeMarkDone.historyVersion);
@@ -670,7 +664,7 @@ describe("plugin RPC integration: markDone exclusion and baseline_hash", () => {
     assert.equal(afterRunning.latestHistoryId, beforeMarkDone.latestHistoryId);
     assert.equal(afterRunning.historyVersion, beforeMarkDone.historyVersion);
 
-    // A real agent write on Turn 2 IS captured with the current done list.
+    // A real agent write on Turn 2 IS captured cleanly without any done list.
     const htmlTurn2 = [
       "<h2>Answer</h2>",
       "<p>Turn 2 answer</p>",
@@ -690,7 +684,7 @@ describe("plugin RPC integration: markDone exclusion and baseline_hash", () => {
     const historyList = await h.rpc.history({ threadId, limit: 10 });
     assert.equal(historyList.entries.length, 2);
     assert.equal(historyList.entries[0]!.html, htmlTurn2);
-    assert.deepEqual(historyList.entries[0]!.done, ["Topic A"]);
+    assert.deepEqual(historyList.entries[0]!.done, []);
     assert.equal(historyList.entries[1]!.html, htmlTurn1);
     assert.deepEqual(historyList.entries[1]!.done, []);
 
@@ -717,8 +711,9 @@ describe("plugin RPC integration: markDone exclusion and baseline_hash", () => {
     const htmlTurn2 = ["<h2>Answer</h2>", "<p>Turn 2 answer without Topic A</p>"].join("\n");
     h.files.set(h.htmlPath, { content: htmlTurn2, modifiedAtMs: 3000 });
 
-    // markDone finds Topic A already absent (removeTopic returns null) and only updates answer-done.json.
+    // markDone finds Topic A already absent (removeTopic returns null) and writes nothing.
     await h.rpc.markDone({ threadId, heading: "Topic A" });
+    assert.equal(h.files.has(path.join(path.dirname(h.htmlPath), "answer-done.json")), false);
 
     // Subsequent read MUST capture Turn 2 into history rather than suppressing it.
     const r2 = await h.rpc.read({ threadId, knownVersion: null });
@@ -1112,11 +1107,11 @@ describe("history cap at 999", () => {
     const threadId = "thr_cap";
     const otherThreadId = "thr_other";
 
-    store.recordSnapshot(otherThreadId, "<h2>Answer</h2>\n<p>Other thread</p>", [], 500);
+    store.recordSnapshot(otherThreadId, "<h2>Answer</h2>\n<p>Other thread</p>", 500);
     store.finalize(otherThreadId);
 
     for (let i = 1; i <= 999; i++) {
-      const id = store.recordSnapshot(threadId, `<h2>Answer</h2>\n<p>Reply ${i}</p>`, [], 1000 + i);
+      const id = store.recordSnapshot(threadId, `<h2>Answer</h2>\n<p>Reply ${i}</p>`, 1000 + i);
       assert.ok(id !== null);
       store.finalize(threadId);
     }
@@ -1143,7 +1138,7 @@ describe("history cap at 999", () => {
     assert.equal(paged[998]!.html, "<h2>Answer</h2>\n<p>Reply 1</p>");
 
     // Inserting the 1000th snapshot caps count at 999 and prunes Reply 1.
-    const id1000 = store.recordSnapshot(threadId, "<h2>Answer</h2>\n<p>Reply 1000</p>", [], 2000);
+    const id1000 = store.recordSnapshot(threadId, "<h2>Answer</h2>\n<p>Reply 1000</p>", 2000);
     assert.ok(id1000 !== null);
     store.finalize(threadId);
 
@@ -1169,7 +1164,7 @@ describe("history cap at 999", () => {
     const store = createHistoryStore(h.db);
 
     for (let i = 1; i <= 999; i++) {
-      store.recordSnapshot(threadId, `<h2>Answer</h2>\n<p>Turn ${i}</p>`, [], 1000 + i);
+      store.recordSnapshot(threadId, `<h2>Answer</h2>\n<p>Turn ${i}</p>`, 1000 + i);
       store.finalize(threadId);
     }
 
@@ -1307,7 +1302,7 @@ describe("removeArtifact", () => {
 });
 
 describe("plugin RPC integration: dismissArtifact and baseline_hash", () => {
-  it("removes artifact from HTML, persists artifact:<href> in answer-done.json, skips history capture, and handles reloads", async () => {
+  it("removes artifact from HTML without writing answer-done.json, skips history capture, and handles reloads", async () => {
     const threadId = "thr_artifact_done";
     const db = new Database(":memory:");
     const files = new Map<string, { content: string; modifiedAtMs: number }>();
@@ -1335,24 +1330,24 @@ describe("plugin RPC integration: dismissArtifact and baseline_hash", () => {
     const beforeDismiss = await h.rpc.read({ threadId, knownVersion: null });
     assert.equal(beforeDismiss.kind, "html");
 
-    // Dismissing an artifact edits answer.html + answer-done.json without adding a history row or bumping historyVersion.
+    // Dismissing an artifact edits answer.html only (no answer-done.json) without adding a history row.
     await h.rpc.dismissArtifact({ threadId, key: "artifact:diff.html" });
+    assert.equal(files.has(path.join(path.dirname(h.htmlPath), "answer-done.json")), false);
     const afterFirst = await h.rpc.read({ threadId, knownVersion: null });
     assert.equal(afterFirst.kind, "html");
     assert.ok(!afterFirst.content.includes('href="./diff.html"'));
     assert.ok(afterFirst.content.includes('<a href="diff.html">Diff</a>'));
     assert.ok(afterFirst.content.includes("<h2>Artifacts</h2>"));
-    assert.deepEqual(afterFirst.done, ["artifact:diff.html"]);
     assert.equal(afterFirst.historyCount, 1);
     assert.equal(afterFirst.latestHistoryId, beforeDismiss.latestHistoryId);
     assert.equal(afterFirst.historyVersion, beforeDismiss.historyVersion);
 
     // Dismissing the last artifact removes <h2>Artifacts</h2> + divider <hr>, still with no phantom history row.
     await h.rpc.dismissArtifact({ threadId, key: "artifact:/home/ryan/code/scratch/scorecard.md" });
+    assert.equal(files.has(path.join(path.dirname(h.htmlPath), "answer-done.json")), false);
     const afterLast = await h.rpc.read({ threadId, knownVersion: null });
     assert.equal(afterLast.kind, "html");
     assert.ok(!afterLast.content.includes("<h2>Artifacts</h2>"));
-    assert.deepEqual(afterLast.done, ["artifact:diff.html", "artifact:/home/ryan/code/scratch/scorecard.md"]);
     assert.equal(afterLast.historyCount, 1);
     assert.equal(afterLast.historyVersion, beforeDismiss.historyVersion);
 
@@ -1368,7 +1363,7 @@ describe("plugin RPC integration: dismissArtifact and baseline_hash", () => {
     assert.equal(afterReloadRunning.historyCount, 1);
     assert.equal(afterReloadRunning.historyVersion, beforeDismiss.historyVersion);
 
-    // Next real agent write IS captured with the persisted artifact done keys.
+    // Next real agent write IS captured cleanly with empty done list.
     const htmlTurn2 = "<h2>Answer</h2>\n<p>Turn 2</p>";
     files.set(h2.htmlPath, { content: htmlTurn2, modifiedAtMs: 5000 });
     h2.emitActive();
@@ -1376,10 +1371,7 @@ describe("plugin RPC integration: dismissArtifact and baseline_hash", () => {
     assert.equal(r2.kind, "html");
     assert.equal(r2.historyCount, 2);
     const listed = await h2.rpc.history({ threadId, limit: 10 });
-    assert.deepEqual(listed.entries[0]!.done, [
-      "artifact:diff.html",
-      "artifact:/home/ryan/code/scratch/scorecard.md",
-    ]);
+    assert.deepEqual(listed.entries[0]!.done, []);
 
     db.close();
   });
@@ -1403,10 +1395,10 @@ describe("plugin RPC integration: dismissArtifact and baseline_hash", () => {
     const htmlTurn2 = "<h2>Answer</h2>\n<p>Turn 2 without A</p>";
     h.files.set(h.htmlPath, { content: htmlTurn2, modifiedAtMs: 2000 });
     await h.rpc.dismissArtifact({ threadId, key: "artifact:a.html" });
+    assert.equal(h.files.has(path.join(path.dirname(h.htmlPath), "answer-done.json")), false);
     const r2 = await h.rpc.read({ threadId, knownVersion: null });
     assert.equal(r2.kind, "html");
     assert.equal(r2.historyCount, 2);
-    assert.deepEqual(r2.done, ["artifact:a.html"]);
 
     // Case 2: Agent writes uncaptured Turn 3 that contains b.html, then dismissArtifact runs before any read.
     await h.emitIdle();

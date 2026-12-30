@@ -18,7 +18,6 @@ const MAX_CACHED_ANSWERS = 64;
 const UNDO_MS = 5000;
 const HISTORY_PAGE_SIZE = 20;
 const MAX_HISTORY_LIMIT = 999;
-const NO_DONE: readonly string[] = [];
 
 type Shown = Exclude<Answer, { kind: "none" } | { kind: "unchanged" }>;
 type CachedState = { kind: "none" } | { kind: "shown"; answer: Shown };
@@ -187,9 +186,9 @@ function dismissTimerKey(threadId: string, key: string): string {
 
 /**
  * Dismissed "For you" topics and "Artifacts" rows. An item hides at once; after UNDO_MS the server
- * removes it from answer.html and records it in answer-done.json. Items stay hidden while pending or persisted.
+ * deletes its block from answer.html. Items stay hidden while pending or waiting for the refreshed answer.
  */
-function useDoneItems(threadId: string, version: string | null, done: readonly string[]) {
+function useDoneItems(threadId: string, version: string | null) {
   const rpc = useRpc<typeof rpcContract>();
   const timers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
   const [pending, setPending] = useState<PendingDismiss[]>([]);
@@ -275,11 +274,10 @@ function useDoneItems(threadId: string, version: string | null, done: readonly s
   const hidden = useMemo(
     () =>
       new Set([
-        ...done,
         ...visiblePending.map((item) => item.key),
         ...removed.filter((item) => item.threadId === threadId).map((item) => item.key),
       ]),
-    [done, visiblePending, removed, threadId],
+    [visiblePending, removed, threadId],
   );
   return {
     pending: visiblePending,
@@ -709,7 +707,7 @@ function AnswerTab({ threadId }: { threadId: string }) {
   const state = useAnswer(threadId);
   const navigate = useBbNavigate();
   const shown = state.kind === "shown" ? state.answer : null;
-  const done = useDoneItems(threadId, shown?.version ?? null, shown?.done ?? NO_DONE);
+  const done = useDoneItems(threadId, shown?.version ?? null);
   const history = useAnswerHistory(
     threadId,
     shown?.kind === "html",
