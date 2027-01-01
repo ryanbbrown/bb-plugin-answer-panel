@@ -15,6 +15,7 @@ Links in an HTML answer become BB links, with BB's right-click menu:
 - `thread:<thread id>`: opens the thread.
 - An absolute file path: BB's file link for the file on the thread's machine (Open preview, Open with, Copy file path, and the rest).
 - A relative path: BB's file link for the file in the thread's storage folder.
+- Local `.html` and `.htm` links (in both `answer.html` and `answer.md`): ordinary left-click opens the served file directly in the external browser via BB's file endpoint, while right-click keeps BB's file menu (including Open preview and Copy file path).
 - `#id`: scrolls inside the pane.
 
 Tables in an HTML answer always fit the pane width, and their cell text always wraps; the pane's table rules override the answer's own CSS for width, layout, `white-space`, `min-width`, and word breaking. Words break between letters only when a table cannot fit otherwise. Each column has a drag handle on the right edge of its first-row cell (not on the last column): dragging it moves width between that column and the next one. The pane keeps the widths of a table, by its first-row text, when the agent rewrites the answer, until the tab closes.

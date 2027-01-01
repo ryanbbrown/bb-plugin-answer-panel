@@ -21,6 +21,8 @@
     "server.test.ts",
     "sections.ts",
     "sections.test.ts",
+    "links.ts",
+    "links.test.ts",
     "app.tsx",
     "native-html.tsx"
   ]

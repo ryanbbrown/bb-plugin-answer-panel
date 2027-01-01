@@ -8,6 +8,7 @@ import {
   useRealtimeConnectionState,
   useRpc,
 } from "@get-bb/plugin-sdk/app";
+import { openInExternalBrowser, resolveMarkdownFileLink } from "./links";
 import { HistoryBar, NativeHtml, type AnswerHistoryController } from "./native-html";
 import type { Answer, HistoryEntry, rpcContract } from "./server";
 
@@ -736,6 +737,7 @@ function AnswerTab({ threadId }: { threadId: string }) {
           <NativeHtml
             content={answer.content}
             baseUrl={answer.baseUrl}
+            storageRootPath={answer.storageRootPath}
             threadId={threadId}
             hostId={answer.hostId}
             hiddenTopics={done.hidden}
@@ -751,15 +753,27 @@ function AnswerTab({ threadId }: { threadId: string }) {
   return (
     <div
       className="size-full overflow-auto p-4"
-      // Inside a plugin, a Markdown file link's own click does not open the file.
+      // Inside a plugin, a Markdown file link's own click does not open the file; `.html`/`.htm`
+      // links open in the external browser while other local files open in BB's preview panel.
       onClickCapture={(event) => {
         if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
         const href = event.target instanceof Element ? event.target.closest("a")?.getAttribute("href") : null;
-        if (!href?.startsWith("file://")) return;
+        const resolved = resolveMarkdownFileLink(href, {
+          baseUrl: answer.baseUrl,
+          storageRootPath: answer.storageRootPath,
+          hostId: answer.hostId,
+        });
+        if (resolved === null) return;
         event.preventDefault();
         event.stopPropagation();
-        const path = decodeURIComponent(new URL(href).pathname);
-        navigate.experimental_openFilePreview({ target: { kind: "host", hostId: answer.hostId, path }, location: null });
+        if (resolved.kind === "external-html") {
+          openInExternalBrowser(resolved.url);
+        } else {
+          navigate.experimental_openFilePreview({
+            target: { kind: "host", hostId: answer.hostId, path: resolved.path },
+            location: null,
+          });
+        }
       }}
     >
       <Markdown

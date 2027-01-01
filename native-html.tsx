@@ -8,6 +8,12 @@ import {
   type ExperimentalLiveFileTarget,
 } from "@get-bb/plugin-sdk/app";
 import {
+  openInExternalBrowser,
+  resolveExternalHtmlUrl,
+  resolveLink,
+  type LinkTarget,
+} from "./links";
+import {
   CollapsedStateStore,
   artifactDoneKey,
   computeCollapsedNodes,
@@ -688,36 +694,6 @@ function makeColumnsResizable(container: HTMLElement, saved: ColumnWidths): () =
 
 const REMOVED_ELEMENTS = "script,iframe,frame,object,embed,base,meta,link,noscript,template,form";
 
-/** Where a link in an answer points. */
-type LinkTarget =
-  | { kind: "url"; url: string }
-  | { kind: "thread"; threadId: string }
-  | { kind: "host-file"; path: string }
-  | { kind: "storage-file"; path: string };
-
-/**
- * Link forms: an http(s) URL, `thread:<id>` (also `@thread:<id>`), an absolute file path
- * on the thread's machine, or a path relative to the thread's storage folder.
- */
-function resolveLink(href: string): LinkTarget | null {
-  const value = href.trim();
-  if (/^https?:\/\//i.test(value)) return { kind: "url", url: value };
-  const thread = /^@?thread:(thr_[A-Za-z0-9_-]+)/.exec(value);
-  if (thread) return { kind: "thread", threadId: thread[1]! };
-  const local = value.replace(/^file:\/\//i, "");
-  if (/^[a-z][a-z0-9+.-]*:/i.test(local)) return null;
-  let path: string;
-  try {
-    path = decodeURI(local.split("#")[0]!);
-  } catch {
-    return null;
-  }
-  if (path === "") return null;
-  if (path.startsWith("/")) return { kind: "host-file", path };
-  if (path.split("/").includes("..")) return null;
-  return { kind: "storage-file", path: path.replace(/^\.\//, "") };
-}
-
 interface Link {
   slot: HTMLElement;
   target: LinkTarget;
@@ -770,18 +746,46 @@ function prepare(content: string, baseUrl: string): { body: HTMLElement; css: st
   return { body: doc.body, css, links, slots };
 }
 
-/** A file link rendered with BB's native FileLink so clicks preview the file and right-click shows BB's menu. */
+/**
+ * A file link rendered with BB's native FileLink so right-click keeps BB's menu.
+ * For `.html`/`.htm` files, ordinary left-click opens the served file in the external browser
+ * instead of BB's file preview panel.
+ */
 function FileAnswerLink({
   html,
   title,
   target,
+  externalBrowserUrl,
 }: {
   html: string;
   title?: string;
   target: ExperimentalLiveFileTarget;
+  externalBrowserUrl: string | null;
 }): ReactNode {
   return (
-    <FileLink target={target} location={null} title={title}>
+    <FileLink
+      target={target}
+      location={null}
+      title={title}
+      onClick={
+        externalBrowserUrl !== null
+          ? (event) => {
+              if (
+                event.defaultPrevented ||
+                event.button !== 0 ||
+                event.metaKey ||
+                event.ctrlKey ||
+                event.shiftKey ||
+                event.altKey
+              ) {
+                return;
+              }
+              event.preventDefault();
+              openInExternalBrowser(externalBrowserUrl);
+            }
+          : undefined
+      }
+    >
       <span dangerouslySetInnerHTML={{ __html: html }} />
     </FileLink>
   );
@@ -789,10 +793,14 @@ function FileAnswerLink({
 
 function AnswerLink({
   link,
+  baseUrl,
+  storageRootPath,
   threadId,
   hostId,
 }: {
   link: Link;
+  baseUrl: string;
+  storageRootPath: string;
   threadId: string;
   hostId: string;
 }): ReactNode {
@@ -812,6 +820,7 @@ function AnswerLink({
           html={link.html}
           title={title}
           target={{ kind: "host", hostId, path: link.target.path }}
+          externalBrowserUrl={resolveExternalHtmlUrl(link.target, { baseUrl, storageRootPath, hostId })}
         />
       );
     case "storage-file":
@@ -820,6 +829,7 @@ function AnswerLink({
           html={link.html}
           title={title}
           target={{ kind: "thread-storage", threadId, path: link.target.path }}
+          externalBrowserUrl={resolveExternalHtmlUrl(link.target, { baseUrl, storageRootPath, hostId })}
         />
       );
     case "thread": {
@@ -978,12 +988,14 @@ export function HistoryBar({ history }: { history: AnswerHistoryController }) {
 function SnapshotFragment({
   entry,
   baseUrl,
+  storageRootPath,
   threadId,
   hostId,
   columnWidths,
 }: {
   entry: HistoryEntry;
   baseUrl: string;
+  storageRootPath: string;
   threadId: string;
   hostId: string;
   columnWidths: ColumnWidths;
@@ -1066,7 +1078,17 @@ function SnapshotFragment({
     <>
       <div ref={root} className={`answer-pane-entry-body ${scopeClass}`} />
       {links.map((link, index) =>
-        createPortal(<AnswerLink link={link} threadId={threadId} hostId={hostId} />, link.slot, String(index)),
+        createPortal(
+          <AnswerLink
+            link={link}
+            baseUrl={baseUrl}
+            storageRootPath={storageRootPath}
+            threadId={threadId}
+            hostId={hostId}
+          />,
+          link.slot,
+          String(index),
+        ),
       )}
     </>
   );
@@ -1076,6 +1098,7 @@ function SnapshotFragment({
 function LiveHtml({
   content,
   baseUrl,
+  storageRootPath,
   threadId,
   hostId,
   hiddenTopics,
@@ -1085,6 +1108,7 @@ function LiveHtml({
 }: {
   content: string;
   baseUrl: string;
+  storageRootPath: string;
   threadId: string;
   hostId: string;
   hiddenTopics: ReadonlySet<string>;
@@ -1166,7 +1190,17 @@ function LiveHtml({
       <style ref={styleRef} />
       <div ref={containerRef} className="answer-pane-live" />
       {links.map((link, index) =>
-        createPortal(<AnswerLink link={link} threadId={threadId} hostId={hostId} />, link.slot, String(index)),
+        createPortal(
+          <AnswerLink
+            link={link}
+            baseUrl={baseUrl}
+            storageRootPath={storageRootPath}
+            threadId={threadId}
+            hostId={hostId}
+          />,
+          link.slot,
+          String(index),
+        ),
       )}
     </>
   );
@@ -1176,12 +1210,14 @@ function LiveHtml({
 function AllHistoryFeed({
   history,
   baseUrl,
+  storageRootPath,
   threadId,
   hostId,
   columnWidths,
 }: {
   history: AnswerHistoryController;
   baseUrl: string;
+  storageRootPath: string;
   threadId: string;
   hostId: string;
   columnWidths: ColumnWidths;
@@ -1225,6 +1261,7 @@ function AllHistoryFeed({
               <SnapshotFragment
                 entry={entry}
                 baseUrl={baseUrl}
+                storageRootPath={storageRootPath}
                 threadId={threadId}
                 hostId={hostId}
                 columnWidths={columnWidths}
@@ -1252,6 +1289,7 @@ function AllHistoryFeed({
 export function NativeHtml({
   content,
   baseUrl,
+  storageRootPath,
   threadId,
   hostId,
   hiddenTopics,
@@ -1261,6 +1299,7 @@ export function NativeHtml({
 }: {
   content: string;
   baseUrl: string;
+  storageRootPath: string;
   threadId: string;
   hostId: string;
   /** Keys of "For you" topics and "artifact:<href>" items to hide. */
@@ -1310,6 +1349,7 @@ export function NativeHtml({
         <LiveHtml
           content={content}
           baseUrl={baseUrl}
+          storageRootPath={storageRootPath}
           threadId={threadId}
           hostId={hostId}
           hiddenTopics={hiddenTopics}
@@ -1323,6 +1363,7 @@ export function NativeHtml({
             key={history.activeEntry.id}
             entry={history.activeEntry}
             baseUrl={baseUrl}
+            storageRootPath={storageRootPath}
             threadId={threadId}
             hostId={hostId}
             columnWidths={columnWidths.current}
@@ -1334,6 +1375,7 @@ export function NativeHtml({
         <AllHistoryFeed
           history={history}
           baseUrl={baseUrl}
+          storageRootPath={storageRootPath}
           threadId={threadId}
           hostId={hostId}
           columnWidths={columnWidths.current}
